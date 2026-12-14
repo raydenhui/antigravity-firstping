@@ -30,7 +30,7 @@ jobs:
         shell: bash
         # Ensures tests are never silently deleted or skipped. Raise MINIMUM_VALIDATION_TESTS when adding tests.
         env:
-          MINIMUM_VALIDATION_TESTS: "29"
+          MINIMUM_VALIDATION_TESTS: "35"
         run: |
           set -euo pipefail
           total_passed=$(awk '/^test result: ok\./ { sum += $4 } END { print sum + 0 }' test-output.txt)

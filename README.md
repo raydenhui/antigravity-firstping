@@ -128,7 +128,8 @@ See [`config.example.json`](config.example.json):
 
 ## Troubleshooting
 
-- **Headless Linux keyring:** `agy` stores credentials in Linux Secret Service (`D-Bus` + `gnome-keyring` / `kwallet`). Ensure your user keyring is unlocked so background runs authenticate silently.
+- **Headless Linux keyring:** On `agy` v1.5.22+, when Secret Service (`org.freedesktop.secrets`) is unavailable on a headless server, `agy` automatically falls back to file-based OAuth credential storage (no `gnome-keyring` daemon required).
+- **Daemon logs:** Background runs log to `~/.local/state/antigravity-firstping/firstping.log` (2 MiB rotating) by default, in addition to `systemd` journal output (`journalctl --user -u antigravity-firstping.service`).
 - **BYOK conflict (`exit 4`):** If `~/.gemini/antigravity-cli/settings.json` sets `"modelProvider": "gemini"`, `agy` bills an API key instead of your subscription. Remove `modelProvider` to track subscription quotas.
 - **Inspect raw usage:** Run `antigravity-firstping doctor --dump-usage` to inspect the raw `agy usage --json` payload and parsed weekly buckets.
 

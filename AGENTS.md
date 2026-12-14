@@ -9,7 +9,7 @@ When a user asks you to deploy `antigravity-firstping` on a Linux machine, run e
 1. **Install the binary (no `sudo` required):**
    - From a local clone: `./install.sh` (or `./install.sh --from-source` if no release binary exists yet).
    - Remote one-liner: `curl -fsSL https://raw.githubusercontent.com/raydenhui/antigravity-firstping/main/install.sh | bash`
-   - Ensure `~/.local/bin` is on `PATH`.
+   - In non-interactive shells, prepend `~/.local/bin` before running any commands (`export PATH="$HOME/.local/bin:$PATH"`) so both `antigravity-firstping` and `agy` resolve, and so `service install` bakes `~/.local/bin` into the unit `PATH`.
 
 2. **Check readiness with `doctor --json`:**
    ```bash
@@ -36,7 +36,7 @@ When a user asks you to deploy `antigravity-firstping` on a Linux machine, run e
    antigravity-firstping status --json
    antigravity-firstping service status --json
    ```
-   Report the active tracked pools, next scheduled UTC reset (`end_time_utc`), and service health.
+   Background daemon logs are written to `~/.local/state/antigravity-firstping/firstping.log` by default (useful if `journalctl --user` is restricted). Report the active tracked pools, next scheduled UTC reset (`end_time_utc`), and service health.
 
 ---
 
