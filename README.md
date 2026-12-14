@@ -1,105 +1,79 @@
 # antigravity-firstping
 
-Ultra-lightweight user-space daemon that triggers your first minimal Google Antigravity prompt right after each weekly quota window expires—maximizing monthly reset cycles without polling or elevated privileges.
+Lightweight Linux user-space daemon that triggers your first minimal Google Antigravity prompt right after each weekly quota window expires—maximizing monthly reset cycles without polling or root privileges.
 
-Built in pure Rust (`std`-only, zero external dependencies) for minimal memory (~1–3 MB RSS), `0.0%` CPU while pending, and straightforward portability from Linux to macOS and Windows.
-
----
-
-## How It Works
-
-Google Antigravity's consumer weekly quota window lasts 7 days from your **first prompt** after the previous window expires. Any idle delay $d$ between expiry and your next prompt pushes future resets forward ($7 + d$ days), shrinking your resets per month ($\frac{30.44}{7 + d}$).
-
-`antigravity-firstping` avoids polling and guarantees minimal server traffic:
-
-1. **Startup check:** Reads persisted `state.json`.
-   - If valid future `end_time_utc` timers are already stored, it resumes sleeping locally with **zero** server calls.
-   - If no timer exists yet (cold start or inactive pool), it queries `agy usage --json` once, detects active weekly pools (`gemini`, and `claude` on Paid Pro/Ultra), and immediately sends a minimal prompt (`"Reply with only: ok"`) using the cheapest model and lowest thinking effort (e.g. `gemini-4-hydrogen-low`).
-2. **Zero-CPU wait:** Sleeps on a kernel `poll(2)` pipe up to `end_time_utc + 15s` (`safety_buffer_secs`), consuming ~0% CPU and waking instantly on `SIGTERM`/`SIGINT`.
-3. **Expiry trigger & single sync:** Fires the minimal prompt right after the stored timer expires, waits 5s, and calls `agy usage --json` **once** to record the exact new 7-day `end_time_utc`.
-4. **Hard 1-fetch/day cap:** Enforces `min_usage_fetch_interval_secs = 86400` in persisted `state.json` (except bounded error retries). If multiple weekly pools expire within 24 hours of each other, the second pool pings immediately on schedule, records a provisional `now + 7d` timestamp, and waits until 24h have elapsed before syncing once.
-5. **ToS & Billing Safety:**
-   - Calls **only** the unmodified official `agy` CLI (`agy login`, `agy usage --json`, `agy models`, `agy -p`). Never extracts OAuth tokens or calls private endpoints.
-   - Always passes `--settings '{"useG1Credits":false}'` and `--disable-slash-commands`, and strips `GEMINI_API_KEY` from child runs so pings never burn Google One AI Credits or bypass your subscription quota.
-   - Enforces a 6-hour per-pool ping cooldown (`min_ping_interval_secs`) and a 3-retry circuit breaker (`[30s, 120s, 300s]` → `1h` cooldown).
-
----
-
-## Prerequisites
-
-- **Linux** (macOS `launchd` and Windows Task Scheduler support planned)
-- **Official Antigravity CLI (`agy`)** v1.5.22+ installed and on `PATH`
-- **Personal Google Account** (Free, Google AI Plus, Paid Google AI Pro, or Google AI Ultra)
-  - *Note:* Google Workspace Team, Workspace PAYG, and Gemini Enterprise shared-quota accounts do not use consumer 5-hour/weekly rolling clocks.
-- **Rust toolchain** (`cargo` / `rustc` 1.70+) to build from source
+- **Minimal footprint:** Pure `std` Rust (zero external crates), ~560 KB binary, ~1.4 MB idle RSS, `0.0%` CPU while sleeping.
+- **Minimal server traffic:** Stores `end_time_utc` locally; makes **0** server fetches on restart while a timer is active and at most **1** usage check per day (except bounded retries).
+- **ToS & billing safe:** Uses only the official `agy` CLI (`--settings '{"useG1Credits":false}'`, `--disable-slash-commands`, `GEMINI_API_KEY` stripped).
+- **Ready for humans and AI agents:** Clean CLI prompts for humans; structured `--json` outputs and deterministic `doctor` exit codes for agents.
 
 ---
 
 ## Quick Start (Linux)
 
-### 1. Build & Install
+### Option A — Deploy Yourself
+
+**1. Install** (downloads a release binary or builds from source into `~/.local/bin`, no `sudo` required):
 
 ```bash
 git clone https://github.com/raydenhui/antigravity-firstping.git
 cd antigravity-firstping
-cargo build --release
-
-mkdir -p ~/.local/bin
-install -m 755 target/release/antigravity-firstping ~/.local/bin/antigravity-firstping
+./install.sh
 ```
 
 Ensure `~/.local/bin` is in your `PATH`.
 
-### 2. Sign In to Antigravity
-
-Desktop with browser:
+**2. Sign in to Antigravity** (uses the official `agy login` OAuth flow):
 
 ```bash
+# Desktop (opens browser)
 antigravity-firstping login
-```
 
-Headless Linux server over SSH:
-
-```bash
+# Headless server / VPS over SSH
 antigravity-firstping login --no-browser
 ```
 
-> **Linux Keyring Note (Headless Servers):** `agy` stores encrypted OAuth session credentials using Linux Secret Service (`D-Bus` + `gnome-keyring` or `kwallet`). Make sure your user session keyring is unlocked (e.g., via `dbus-run-session` / PAM keyring unlock) so background runs can access cached tokens silently.
-
-### 3. Verify Your Environment
+**3. Verify and enable auto-start** (`systemd --user`):
 
 ```bash
-antigravity-firstping doctor --dump-usage
-```
-
-This checks `agy --version`, login status, BYOK override absence, cheapest model resolution per pool, live `agy usage --json` parsing, and `systemd --user` status.
-
-### 4. Test a Single Pass (Dry Run)
-
-```bash
-antigravity-firstping once --dry-run
-```
-
-### 5. Run Standalone or Enable Auto-Start (`systemd --user`)
-
-Run directly in the foreground:
-
-```bash
-antigravity-firstping run
-```
-
-Or install as a regular user-space service (no `sudo` required, restarts automatically on reboot or failure):
-
-```bash
+antigravity-firstping doctor
 antigravity-firstping service install
-antigravity-firstping service status
+antigravity-firstping status
 ```
 
-On headless Linux servers/VPS where you are not logged in continuously, enable lingering once so your user service starts at boot:
+On headless servers where no interactive login session stays open, enable lingering once so your user service starts automatically on boot:
 
 ```bash
 loginctl enable-linger "$USER"
 ```
+
+### Option B — Deploy with an AI Agent
+
+Paste this into your coding agent on the target Linux machine (only the Google sign-in step needs you):
+
+> Deploy `https://github.com/raydenhui/antigravity-firstping` on this machine following `AGENTS.md`. Install the binary, run `doctor --json`, pause and give me the exact `login` command only if sign-in is required, then enable the user service and confirm `status --json`.
+
+---
+
+## How It Works
+
+Google Antigravity's consumer weekly quota window runs for 7 days starting on your **first prompt** after the previous window expires. Any idle gap $d$ pushes your next reset out ($7 + d$ days), reducing resets per month ($\frac{30.44}{7 + d}$).
+
+1. **Startup:** Loads persisted `state.json`.
+   - If active future `end_time_utc` timers exist, resumes sleeping immediately with **0** server fetches.
+   - Otherwise queries `agy usage --json` once, detects active weekly pools (`gemini`, plus `claude` on Paid Pro/Ultra), and immediately sends `"Reply with only: ok"` using the cheapest model and lowest thinking effort (e.g. `gemini-4-hydrogen-low`) for any pool with no active timer.
+2. **Sleep:** Blocks in kernel `poll(2)` until `end_time_utc + 15s` (`safety_buffer_secs`) with `0.0%` CPU and instant `SIGTERM`/`SIGINT` exit.
+3. **Reset trigger:** Fires the minimal prompt strictly after expiry, waits 5s, and calls `agy usage --json` once to save the new 7-day `end_time_utc`.
+4. **Daily cap & circuit breaker:** Enforces at most 1 usage fetch per 24h (`min_usage_fetch_interval_secs = 86400`), defers staggered multi-pool syncs cleanly, enforces a 6h per-pool ping cooldown, and stops retrying after 3 attempts (`[30s, 120s, 300s]` → `1h` cooldown).
+
+---
+
+## Prerequisites
+
+- **Linux** (`x86_64` or `aarch64`; macOS `launchd` and Windows Task Scheduler planned)
+- **Official Antigravity CLI (`agy`)** v1.5.22+ installed and on `PATH`
+- **Personal Google Account** (Free, Google AI Plus, Paid Google AI Pro, or Google AI Ultra; Workspace shared-quota tiers do not use consumer rolling clocks)
+- **Rust toolchain** (`cargo` / `rustc` 1.70+) if building from source
 
 ---
 
@@ -107,20 +81,22 @@ loginctl enable-linger "$USER"
 
 | Command | Description |
 | :--- | :--- |
-| `antigravity-firstping login [--no-browser]` | Authenticate via official `agy login` |
-| `antigravity-firstping run` | Run the daemon in foreground until `SIGTERM`/`SIGINT` |
-| `antigravity-firstping once [--dry-run] [--force-sync]` | Run a single check/trigger pass and exit |
-| `antigravity-firstping status [--refresh] [--json]` | Inspect stored timers (**zero** server calls unless `--refresh`) |
-| `antigravity-firstping doctor [--dump-usage]` | Run diagnostics on `agy`, auth, models, and parser |
-| `antigravity-firstping config init [--force] \| show` | Generate or print `~/.config/antigravity-firstping/config.json` |
-| `antigravity-firstping service install \| uninstall \| status \| print` | Manage Linux `systemd --user` auto-start |
+| `antigravity-firstping login [--no-browser]` | Sign in via official `agy login` |
+| `antigravity-firstping run` | Run the zero-CPU sleep daemon in foreground |
+| `antigravity-firstping once [--dry-run] [--force-sync] [--json]` | Run a single check/trigger pass and exit |
+| `antigravity-firstping status [--refresh] [--json]` | Show stored timers (**0** server calls unless `--refresh`) |
+| `antigravity-firstping doctor [--dump-usage] [--json]` | Check `agy`, auth, models, parser, and systemd |
+| `antigravity-firstping config init [--force] \| show` | Create or inspect `~/.config/antigravity-firstping/config.json` |
+| `antigravity-firstping service install \| uninstall \| status [--json] \| print` | Manage Linux `systemd --user` auto-start |
+
+`doctor` exit codes: `0` = ready, `1` = unexpected error, `2` = human login required, `3` = `agy` missing, `4` = BYOK `modelProvider` conflict.
 
 ---
 
 ## Configuration
 
-Default location: `~/.config/antigravity-firstping/config.json` (override with `--config` or `XDG_CONFIG_HOME`).  
-State & lock directory: `~/.local/state/antigravity-firstping/` (override with `--state-dir` or `XDG_STATE_HOME`).
+Config file: `~/.config/antigravity-firstping/config.json` (override with `--config` or `XDG_CONFIG_HOME`).  
+State & lock: `~/.local/state/antigravity-firstping/` (override with `--state-dir` or `XDG_STATE_HOME`).
 
 See [`config.example.json`](config.example.json):
 
@@ -144,21 +120,24 @@ See [`config.example.json`](config.example.json):
 }
 ```
 
-Key options:
-- **`pools`**: Leave `[]` to auto-detect and track every weekly pool your account exposes (e.g., `gemini` + `claude` on Paid Pro/Ultra). Set `["gemini"]` to restrict to Gemini only.
-- **`pool_models`**: Optional explicit overrides, e.g. `{"gemini": {"model": "gemini-4-hydrogen-low", "effort": null}}`.
-- **`safety_buffer_secs`**: Seconds to wait past the stored UTC expiry before firing (default `15s`) so clock skew never hits the expiring week.
-- **`webhook_url`**: Optional HTTP/HTTPS endpoint for JSON alerts (`curl -K -` passes URL and payload via stdin so tokens never appear in process `argv`).
+- **`pools`**: Leave `[]` to auto-detect all weekly pools (`gemini`, `claude`), or set `["gemini"]` to restrict to Gemini only.
+- **`pool_models`**: Optional explicit per-pool overrides, e.g. `{"gemini": {"model": "gemini-4-hydrogen-low", "effort": null}}`.
+- **`webhook_url`**: Optional HTTP/HTTPS webhook endpoint for JSON alerts (`curl -K -` keeps tokens out of `ps`).
+
+---
+
+## Troubleshooting
+
+- **Headless Linux keyring:** `agy` stores credentials in Linux Secret Service (`D-Bus` + `gnome-keyring` / `kwallet`). Ensure your user keyring is unlocked so background runs authenticate silently.
+- **BYOK conflict (`exit 4`):** If `~/.gemini/antigravity-cli/settings.json` sets `"modelProvider": "gemini"`, `agy` bills an API key instead of your subscription. Remove `modelProvider` to track subscription quotas.
+- **Inspect raw usage:** Run `antigravity-firstping doctor --dump-usage` to inspect the raw `agy usage --json` payload and parsed weekly buckets.
 
 ---
 
 ## Roadmap
 
 - **v0.1 (Current):** Linux user-space daemon + `systemd --user` auto-start
-- **Next:** macOS (`launchd` LaunchAgent + `pmset` wake-from-sleep support)
-- **Next:** Windows (native Task Scheduler integration + `WakeToRun`)
-
----
+- **Next:** macOS (`launchd` + `pmset` wake-from-sleep) and Windows (Task Scheduler)
 
 ## License
 
