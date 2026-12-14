@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -76,6 +76,7 @@ pub trait AgyClient {
 pub struct RealAgyClient {
     agy_bin: String,
     timeout: Duration,
+    ping_workdir: Option<PathBuf>,
 }
 
 impl RealAgyClient {
@@ -83,15 +84,33 @@ impl RealAgyClient {
         Self {
             agy_bin,
             timeout: Duration::from_secs(command_timeout_secs),
+            ping_workdir: None,
         }
     }
 
+    pub fn with_ping_workdir(mut self, dir: PathBuf) -> Self {
+        self.ping_workdir = Some(dir);
+        self
+    }
+
     fn run_captured(&self, args: &[&str], strip_byok_env: bool) -> Result<(i32, String, String), AgyError> {
+        self.run_captured_in(args, strip_byok_env, None)
+    }
+
+    fn run_captured_in(
+        &self,
+        args: &[&str],
+        strip_byok_env: bool,
+        cwd: Option<&Path>,
+    ) -> Result<(i32, String, String), AgyError> {
         let mut cmd = Command::new(&self.agy_bin);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
 
         if strip_byok_env {
             // Ensure shell API-key overrides never hijack subscription quota triggers.
@@ -175,7 +194,13 @@ impl AgyClient for RealAgyClient {
             .unwrap_or(false);
 
         let (code, stdout, stderr) = self.run_captured(&["login", "--status"], true)?;
-        let combined = format!("{} {}", stdout.trim(), stderr.trim()).trim().to_string();
+        let out_trimmed = stdout.trim();
+        let err_clean = sanitize_agy_stderr(&stderr);
+        let combined = if code == 0 && !out_trimmed.is_empty() {
+            out_trimmed.to_string()
+        } else {
+            format!("{} {}", out_trimmed, err_clean).trim().to_string()
+        };
 
         if byok_active_in_settings {
             return Ok(AuthStatus {
@@ -238,11 +263,12 @@ impl AgyClient for RealAgyClient {
     fn agy_version(&self) -> Result<String, AgyError> {
         let (code, stdout, stderr) = self.run_captured(&["--version"], true)?;
         if code != 0 {
+            let err_clean = sanitize_agy_stderr(&stderr);
             return Err(AgyError::CommandFailed(format!(
                 "`{} --version` exited {}: {}",
                 self.agy_bin,
                 code,
-                stderr.trim()
+                err_clean
             )));
         }
         Ok(stdout.trim().to_string())
@@ -250,15 +276,16 @@ impl AgyClient for RealAgyClient {
 
     fn fetch_usage_raw(&self) -> Result<String, AgyError> {
         let (code, stdout, stderr) = self.run_captured(&["usage", "--json"], true)?;
+        let err_clean = sanitize_agy_stderr(&stderr);
         if code != 0 && stdout.trim().is_empty() {
             return Err(classify_cli_failure(&format!(
                 "`agy usage --json` exited {}: {}",
                 code,
-                stderr.trim()
+                err_clean
             )));
         }
         Ok(if stdout.trim().is_empty() {
-            stderr
+            err_clean
         } else {
             stdout
         })
@@ -276,10 +303,11 @@ impl AgyClient for RealAgyClient {
     fn list_models(&self) -> Result<Vec<ModelEntry>, AgyError> {
         let (code, stdout, stderr) = self.run_captured(&["models"], true)?;
         if code != 0 {
+            let err_clean = sanitize_agy_stderr(&stderr);
             return Err(classify_cli_failure(&format!(
                 "`agy models` exited {}: {}",
                 code,
-                stderr.trim()
+                err_clean
             )));
         }
         Ok(parse_models_output(&stdout))
@@ -326,7 +354,12 @@ impl RealAgyClient {
             &timeout_arg,
         ]);
 
-        let (code, stdout, stderr) = self.run_captured(&args, true)?;
+        if let Some(ref dir) = self.ping_workdir {
+            let _ = fs::create_dir_all(dir);
+        }
+        let (code, stdout, stderr) =
+            self.run_captured_in(&args, true, self.ping_workdir.as_deref())?;
+        let err_clean = sanitize_agy_stderr(&stderr);
         if !stdout.trim().is_empty() {
             match parse_ping_output(&stdout) {
                 Ok(res) if code == 0 => return Ok(res),
@@ -337,10 +370,10 @@ impl RealAgyClient {
                     )));
                 }
                 Err(msg) => {
-                    let combined = if stderr.trim().is_empty() {
+                    let combined = if err_clean.is_empty() {
                         msg
                     } else {
-                        format!("{} ({})", msg, stderr.trim())
+                        format!("{} ({})", msg, err_clean)
                     };
                     return Err(classify_cli_failure(&combined));
                 }
@@ -350,13 +383,36 @@ impl RealAgyClient {
         Err(classify_cli_failure(&format!(
             "`agy -p` exited {}: {}",
             code,
-            stderr.trim()
+            err_clean
         )))
     }
 }
 
+/// Strips benign headless keyring-fallback warnings emitted by `agy` when no Secret Service daemon exists.
+pub(crate) fn sanitize_agy_stderr(stderr: &str) -> String {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            !(lower.contains("falling back to file")
+                && (lower.contains("keyring")
+                    || lower.contains("org.freedesktop.secrets")
+                    || lower.contains("composite_token_storage")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn classify_cli_failure(msg: &str) -> AgyError {
-    let lower = msg.to_ascii_lowercase();
+    let clean = sanitize_agy_stderr(msg);
+    let lower = clean.to_ascii_lowercase();
+    let display = if clean.is_empty() {
+        msg.trim().to_string()
+    } else {
+        clean
+    };
     if lower.contains("not logged in")
         || lower.contains("authentication required")
         || lower.contains("sign in")
@@ -365,17 +421,17 @@ fn classify_cli_failure(msg: &str) -> AgyError {
         || lower.contains("token expired")
         || lower.contains("unauthorized")
     {
-        AgyError::AuthRequired(msg.to_string())
+        AgyError::AuthRequired(display)
     } else if lower.contains("invalid model") || lower.contains("not recognized as a known model") {
-        AgyError::InvalidModel(msg.to_string())
+        AgyError::InvalidModel(display)
     } else if lower.contains("quota")
         || lower.contains("rate limit")
         || lower.contains("exhausted")
         || lower.contains("limit reached")
     {
-        AgyError::QuotaExhausted(msg.to_string())
+        AgyError::QuotaExhausted(display)
     } else {
-        AgyError::CommandFailed(msg.to_string())
+        AgyError::CommandFailed(display)
     }
 }
 
@@ -395,4 +451,44 @@ pub fn check_cli_settings_byok() -> bool {
         .and_then(|v| v.as_str())
         .map(|s| s.eq_ignore_ascii_case("gemini"))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_headless_keyring_fallback_warning() {
+        let raw = "W1215 01:25:51.043173       1 composite_token_storage.go:699] Failed to load stored token from keyring, falling back to file: The name org.freedesktop.secrets was not provided by any .service files\nactual error line\n";
+        assert_eq!(sanitize_agy_stderr(raw), "actual error line");
+
+        let only_warn = "W1215 01:25:51.043173 1 composite_token_storage.go:699] Failed to load stored token from keyring, falling back to file: The name org.freedesktop.secrets was not provided by any .service files";
+        assert_eq!(sanitize_agy_stderr(only_warn), "");
+    }
+
+    #[test]
+    fn classify_cli_failure_ignores_keyring_fallback_noise() {
+        let warn = "W1215 01:25:51.043173 1 composite_token_storage.go:699] Failed to load stored token from keyring, falling back to file: The name org.freedesktop.secrets was not provided by any .service files";
+
+        assert!(matches!(
+            classify_cli_failure(&format!("{}\nconnection reset by peer", warn)),
+            AgyError::CommandFailed(_)
+        ));
+        assert!(matches!(
+            classify_cli_failure(&format!("{}\ninvalid model: bad-slug", warn)),
+            AgyError::InvalidModel(_)
+        ));
+        assert!(matches!(
+            classify_cli_failure(&format!("{}\nquota exceeded", warn)),
+            AgyError::QuotaExhausted(_)
+        ));
+        assert!(matches!(
+            classify_cli_failure("not logged in"),
+            AgyError::AuthRequired(_)
+        ));
+        assert!(matches!(
+            classify_cli_failure("keyring locked"),
+            AgyError::AuthRequired(_)
+        ));
+    }
 }
