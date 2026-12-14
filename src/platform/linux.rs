@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::config::home_dir;
+use crate::platform::ServiceInfo;
 use crate::time_util::now_unix_millis;
 
 const LOCK_EX: i32 = 2;
@@ -328,26 +329,62 @@ pub fn systemd_service_status() -> Result<String, String> {
     Ok(text)
 }
 
-pub fn query_systemd_summary() -> Option<String> {
+pub fn query_service_info() -> ServiceInfo {
     let unit_path = systemd_unit_path();
-    if !unit_path.exists() {
-        return Some("not installed".to_string());
+    let installed = unit_path.exists();
+    let systemd_available = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let (active, enabled) = if installed && systemd_available {
+        let act = Command::new("systemctl")
+            .args(["--user", "is-active", SYSTEMD_UNIT_NAME])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        let en = Command::new("systemctl")
+            .args(["--user", "is-enabled", SYSTEMD_UNIT_NAME])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        (act, en)
+    } else if !systemd_available {
+        ("unavailable".to_string(), "unavailable".to_string())
+    } else {
+        ("inactive".to_string(), "disabled".to_string())
+    };
+
+    ServiceInfo {
+        supported: true,
+        systemd_available,
+        unit_path: Some(unit_path.display().to_string()),
+        installed,
+        active,
+        enabled,
+        linger: check_linger_status(),
     }
-    let active = Command::new("systemctl")
-        .args(["--user", "is-active", SYSTEMD_UNIT_NAME])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    let enabled = Command::new("systemctl")
-        .args(["--user", "is-enabled", SYSTEMD_UNIT_NAME])
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    Some(format!("installed (active={}, enabled={})", active, enabled))
+}
+
+pub fn query_systemd_summary() -> Option<String> {
+    let info = query_service_info();
+    if !info.installed {
+        if info.systemd_available {
+            Some("not installed".to_string())
+        } else {
+            Some("not installed (systemd --user unavailable)".to_string())
+        }
+    } else {
+        Some(format!(
+            "installed (active={}, enabled={})",
+            info.active, info.enabled
+        ))
+    }
 }
 
 pub fn check_linger_status() -> Option<String> {

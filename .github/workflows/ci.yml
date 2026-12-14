@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build, test, and verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit and integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --all-targets --locked 2>&1 | tee test-output.txt
+
+      - name: Check test count did not drop
+        shell: bash
+        # Ensures tests are never silently deleted or skipped. Raise MINIMUM_VALIDATION_TESTS when adding tests.
+        env:
+          MINIMUM_VALIDATION_TESTS: "29"
+        run: |
+          set -euo pipefail
+          total_passed=$(awk '/^test result: ok\./ { sum += $4 } END { print sum + 0 }' test-output.txt)
+          total_ignored=$(awk '/^test result: / { gsub(";", "", $8); sum += $8 } END { print sum + 0 }' test-output.txt)
+          echo "Tests passed: ${total_passed} (floor: ${MINIMUM_VALIDATION_TESTS}), ignored: ${total_ignored}"
+          if (( total_ignored > 0 )); then
+            echo "Error: ${total_ignored} tests were ignored." >&2
+            exit 1
+          fi
+          if (( total_passed < MINIMUM_VALIDATION_TESTS )); then
+            echo "Error: Only ${total_passed} tests ran, below floor ${MINIMUM_VALIDATION_TESTS}." >&2
+            exit 1
+          fi
+
+      - name: Build strict release binary
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          ./target/release/antigravity-firstping --version
+          ls -lh target/release/antigravity-firstping
+
+      - name: Lint install script
+        shell: bash
+        run: bash -n install.sh
+
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output
+          path: test-output.txt
+          if-no-files-found: ignore
+          retention-days: 14

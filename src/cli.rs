@@ -2,14 +2,14 @@ use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
 
-use crate::agy::{check_cli_settings_byok, AgyClient, RealAgyClient};
+use crate::agy::{check_cli_settings_byok, AgyClient, AgyError, RealAgyClient};
 use crate::config::{default_config_path, default_state_dir, expand_tilde, Config};
 use crate::json::{to_json_pretty, JsonValue};
 use crate::log::{LogLevel, Logger};
-use crate::parser::select_cheapest_model;
+use crate::parser::{parse_usage_output, select_cheapest_model, UsageParseError};
 use crate::platform::{self, ProcessLock, Sleeper};
 use crate::scheduler::{Scheduler, SleeperDelay, StepOutcome, SystemClock};
-use crate::state::{AppState, EndTimeSource, PoolState};
+use crate::state::{AppState, EndTimeSource, ModelSpec, PoolState};
 use crate::time_util::{format_duration_human, format_rfc3339_utc, now_unix_secs};
 use crate::webhook::WebhookNotifier;
 
@@ -232,13 +232,15 @@ fn cmd_run(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
 fn cmd_once(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
     let mut dry_run = false;
     let mut force_sync = false;
+    let mut as_json = false;
     for a in args {
         match a.as_str() {
             "--dry-run" => dry_run = true,
             "--force-sync" => force_sync = true,
+            "--json" => as_json = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: antigravity-firstping once [--dry-run] [--force-sync]\n\n\
+                    "Usage: antigravity-firstping once [--dry-run] [--force-sync] [--json]\n\n\
                      Executes a single check/trigger pass and exits."
                 );
                 return Ok(0);
@@ -264,7 +266,7 @@ fn cmd_once(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
 
     let mut sched = Scheduler {
         config: &cfg,
-        state_path,
+        state_path: state_path.clone(),
         state,
         client: &client,
         clock: &clock,
@@ -273,7 +275,44 @@ fn cmd_once(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
         notifier: &notifier,
     };
 
-    let (_outcome, stats) = sched.run_step(dry_run, force_sync);
+    let (outcome, stats) = sched.run_step(dry_run, force_sync);
+    if as_json {
+        let next_wakeup_epoch = match outcome {
+            StepOutcome::SleepUntil(ts) => Some(ts),
+            StepOutcome::Interrupted => None,
+        };
+        let mut root = BTreeMap::new();
+        root.insert("dry_run".to_string(), JsonValue::Bool(dry_run));
+        root.insert("force_sync".to_string(), JsonValue::Bool(force_sync));
+        root.insert(
+            "usage_fetches".to_string(),
+            JsonValue::Number(stats.usage_fetches as f64),
+        );
+        root.insert(
+            "pings_sent".to_string(),
+            JsonValue::Number(stats.pings_sent as f64),
+        );
+        root.insert("errors".to_string(), JsonValue::Number(stats.errors as f64));
+        root.insert(
+            "next_wakeup_epoch".to_string(),
+            match next_wakeup_epoch {
+                Some(ts) => JsonValue::Number(ts as f64),
+                None => JsonValue::Null,
+            },
+        );
+        root.insert(
+            "next_wakeup_utc".to_string(),
+            match next_wakeup_epoch {
+                Some(ts) => JsonValue::String(format_rfc3339_utc(ts)),
+                None => JsonValue::Null,
+            },
+        );
+        root.insert(
+            "state_path".to_string(),
+            JsonValue::String(state_path.display().to_string()),
+        );
+        println!("{}", to_json_pretty(&JsonValue::Object(root)).trim_end());
+    }
     if stats.errors > 0 && stats.pings_sent == 0 && stats.usage_fetches == 0 {
         return Ok(1);
     }
@@ -433,13 +472,16 @@ fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
 
 fn cmd_doctor(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
     let mut dump_usage = false;
+    let mut as_json = false;
     for a in args {
         match a.as_str() {
             "--dump-usage" => dump_usage = true,
+            "--json" => as_json = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: antigravity-firstping doctor [--dump-usage]\n\n\
-                     Verifies official `agy` CLI installation, auth, models, quota parsing, and systemd user status."
+                    "Usage: antigravity-firstping doctor [--dump-usage] [--json]\n\n\
+                     Verifies official `agy` CLI installation, auth, models, quota parsing, and systemd user status.\n\
+                     Exit codes: 0=ready, 1=error, 2=human login required, 3=agy missing, 4=BYOK conflict."
                 );
                 return Ok(0);
             }
@@ -450,57 +492,389 @@ fn cmd_doctor(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
     let (cfg, _) = Config::load_or_default(&opts.config_path)?;
     let (state_path, lock_path) = state_paths(opts);
     let client = RealAgyClient::new(cfg.agy_bin.clone(), cfg.command_timeout_secs);
-    let mut ok = true;
+    let service_info = platform::query_service_info();
+
+    let byok_active = check_cli_settings_byok();
+    let byok_env_present = env::var_os("GEMINI_API_KEY")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+
+    let mut agy_ok = false;
+    let mut agy_version: Option<String> = None;
+    let mut agy_error: Option<String> = None;
+
+    let mut auth_skipped = true;
+    let mut auth_ok = false;
+    let mut logged_in = false;
+    let mut auth_detail: Option<String> = None;
+
+    let mut models_skipped = true;
+    let mut models_ok = false;
+    let mut models_count: usize = 0;
+    let mut models_selected: BTreeMap<String, ModelSpec> = BTreeMap::new();
+    let mut models_error: Option<String> = None;
+
+    let mut usage_skipped = true;
+    let mut usage_ok = false;
+    let mut usage_raw_dump: Option<String> = None;
+    let mut usage_buckets: Vec<crate::parser::QuotaBucket> = Vec::new();
+    let mut usage_error: Option<String> = None;
+
+    let mut ready = false;
+    let mut exit_code: i32 = 1;
+    let mut next_action = "inspect_usage".to_string();
+    let mut human_interaction_required = false;
+    let mut human_hint: Option<String> = None;
+
+    let login_hint = "Run `antigravity-firstping login` (desktop) or `antigravity-firstping login --no-browser` (SSH) interactively.";
+
+    match client.agy_version() {
+        Ok(ver) => {
+            agy_ok = true;
+            agy_version = Some(ver);
+        }
+        Err(AgyError::NotInstalled(msg)) => {
+            agy_error = Some(msg);
+            exit_code = 3;
+            next_action = "install_agy".to_string();
+        }
+        Err(err) => {
+            agy_error = Some(err.to_string());
+            exit_code = 1;
+            next_action = "inspect_agy".to_string();
+        }
+    }
+
+    if agy_ok && byok_active {
+        exit_code = 4;
+        next_action = "remove_byok".to_string();
+        human_hint = Some(
+            "Remove `\"modelProvider\": \"gemini\"` from ~/.gemini/antigravity-cli/settings.json so `agy` uses subscription quota."
+                .to_string(),
+        );
+    } else if agy_ok {
+        auth_skipped = false;
+        match client.check_auth() {
+            Ok(auth) if auth.byok_active_in_settings => {
+                auth_detail = Some(auth.detail.clone());
+                exit_code = 4;
+                next_action = "remove_byok".to_string();
+            }
+            Ok(auth) if auth.logged_in => {
+                auth_ok = true;
+                logged_in = true;
+                auth_detail = Some(auth.detail);
+            }
+            Ok(auth) => {
+                logged_in = false;
+                auth_detail = Some(auth.detail);
+                exit_code = 2;
+                next_action = "human_login".to_string();
+                human_interaction_required = true;
+                human_hint = Some(login_hint.to_string());
+            }
+            Err(AgyError::AuthRequired(msg)) => {
+                auth_detail = Some(msg);
+                exit_code = 2;
+                next_action = "human_login".to_string();
+                human_interaction_required = true;
+                human_hint = Some(login_hint.to_string());
+            }
+            Err(AgyError::ByokOverrideActive(msg)) => {
+                auth_detail = Some(msg);
+                exit_code = 4;
+                next_action = "remove_byok".to_string();
+            }
+            Err(err) => {
+                auth_detail = Some(err.to_string());
+                exit_code = 1;
+                next_action = "inspect_auth".to_string();
+            }
+        }
+    }
+
+    let now = now_unix_secs();
+    if auth_ok {
+        models_skipped = false;
+        match client.list_models() {
+            Ok(models) => {
+                models_ok = true;
+                models_count = models.len();
+                for pool in ["gemini", "claude"] {
+                    if cfg.should_track_pool(pool) {
+                        if let Some(spec) =
+                            select_cheapest_model(pool, &models, cfg.pool_models.get(pool))
+                        {
+                            models_selected.insert(pool.to_string(), spec);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                models_error = Some(e.to_string());
+            }
+        }
+
+        usage_skipped = false;
+        match client.fetch_usage_raw() {
+            Ok(raw) => {
+                if dump_usage {
+                    usage_raw_dump = Some(raw.trim().to_string());
+                }
+                match parse_usage_output(&raw, now) {
+                    Ok(snap) => {
+                        usage_ok = true;
+                        usage_buckets = snap.buckets.into_values().collect();
+                        ready = true;
+                        exit_code = 0;
+                        next_action = if service_info.systemd_available && !service_info.installed {
+                            "install_service".to_string()
+                        } else {
+                            "ready".to_string()
+                        };
+                    }
+                    Err(UsageParseError::AuthRequired(m)) => {
+                        usage_error = Some(m);
+                        exit_code = 2;
+                        next_action = "human_login".to_string();
+                        human_interaction_required = true;
+                        human_hint = Some(login_hint.to_string());
+                    }
+                    Err(UsageParseError::ApiKeyModeActive(m)) => {
+                        usage_error = Some(m);
+                        exit_code = 4;
+                        next_action = "remove_byok".to_string();
+                    }
+                    Err(UsageParseError::Malformed(m)) => {
+                        usage_error = Some(m);
+                        exit_code = 1;
+                        next_action = "inspect_usage".to_string();
+                    }
+                }
+            }
+            Err(AgyError::AuthRequired(m)) => {
+                usage_error = Some(m);
+                exit_code = 2;
+                next_action = "human_login".to_string();
+                human_interaction_required = true;
+                human_hint = Some(login_hint.to_string());
+            }
+            Err(AgyError::ByokOverrideActive(m)) => {
+                usage_error = Some(m);
+                exit_code = 4;
+                next_action = "remove_byok".to_string();
+            }
+            Err(e) => {
+                usage_error = Some(e.to_string());
+                exit_code = 1;
+                next_action = "inspect_usage".to_string();
+            }
+        }
+    }
+
+    if as_json {
+        let mut agy_obj = BTreeMap::new();
+        agy_obj.insert("ok".to_string(), JsonValue::Bool(agy_ok));
+        agy_obj.insert(
+            "version".to_string(),
+            match &agy_version {
+                Some(v) => JsonValue::String(v.clone()),
+                None => JsonValue::Null,
+            },
+        );
+        agy_obj.insert(
+            "error".to_string(),
+            match &agy_error {
+                Some(e) => JsonValue::String(e.clone()),
+                None => JsonValue::Null,
+            },
+        );
+
+        let mut byok_obj = BTreeMap::new();
+        byok_obj.insert("ok".to_string(), JsonValue::Bool(!byok_active));
+        byok_obj.insert(
+            "model_provider_gemini".to_string(),
+            JsonValue::Bool(byok_active),
+        );
+        byok_obj.insert(
+            "env_gemini_api_key_present".to_string(),
+            JsonValue::Bool(byok_env_present),
+        );
+
+        let mut auth_obj = BTreeMap::new();
+        auth_obj.insert("ok".to_string(), JsonValue::Bool(auth_ok));
+        auth_obj.insert("logged_in".to_string(), JsonValue::Bool(logged_in));
+        auth_obj.insert("skipped".to_string(), JsonValue::Bool(auth_skipped));
+        auth_obj.insert(
+            "detail".to_string(),
+            match &auth_detail {
+                Some(d) => JsonValue::String(d.clone()),
+                None => JsonValue::Null,
+            },
+        );
+
+        let mut selected_obj = BTreeMap::new();
+        for (pool, spec) in &models_selected {
+            let mut m = BTreeMap::new();
+            m.insert("model".to_string(), JsonValue::String(spec.model.clone()));
+            m.insert(
+                "effort".to_string(),
+                match &spec.effort {
+                    Some(e) => JsonValue::String(e.clone()),
+                    None => JsonValue::Null,
+                },
+            );
+            m.insert("source".to_string(), JsonValue::String(spec.source.clone()));
+            selected_obj.insert(pool.clone(), JsonValue::Object(m));
+        }
+        let mut models_obj = BTreeMap::new();
+        models_obj.insert("ok".to_string(), JsonValue::Bool(models_ok));
+        models_obj.insert("skipped".to_string(), JsonValue::Bool(models_skipped));
+        models_obj.insert(
+            "count".to_string(),
+            JsonValue::Number(models_count as f64),
+        );
+        models_obj.insert("selected".to_string(), JsonValue::Object(selected_obj));
+        models_obj.insert(
+            "error".to_string(),
+            match &models_error {
+                Some(e) => JsonValue::String(e.clone()),
+                None => JsonValue::Null,
+            },
+        );
+
+        let buckets_arr: Vec<JsonValue> = usage_buckets
+            .iter()
+            .map(|b| {
+                let mut m = BTreeMap::new();
+                m.insert("pool".to_string(), JsonValue::String(b.pool.clone()));
+                m.insert(
+                    "bucket_id".to_string(),
+                    JsonValue::String(b.bucket_id.clone()),
+                );
+                m.insert("timer_active".to_string(), JsonValue::Bool(b.timer_active));
+                m.insert(
+                    "end_time_epoch".to_string(),
+                    match b.end_time_utc {
+                        Some(ts) => JsonValue::Number(ts as f64),
+                        None => JsonValue::Null,
+                    },
+                );
+                m.insert(
+                    "end_time_utc".to_string(),
+                    match b.end_time_utc {
+                        Some(ts) => JsonValue::String(format_rfc3339_utc(ts)),
+                        None => JsonValue::Null,
+                    },
+                );
+                m.insert(
+                    "remaining_fraction".to_string(),
+                    match b.remaining_fraction {
+                        Some(f) => JsonValue::Number(f),
+                        None => JsonValue::Null,
+                    },
+                );
+                JsonValue::Object(m)
+            })
+            .collect();
+
+        let mut usage_obj = BTreeMap::new();
+        usage_obj.insert("ok".to_string(), JsonValue::Bool(usage_ok));
+        usage_obj.insert("skipped".to_string(), JsonValue::Bool(usage_skipped));
+        usage_obj.insert("weekly_buckets".to_string(), JsonValue::Array(buckets_arr));
+        usage_obj.insert(
+            "error".to_string(),
+            match &usage_error {
+                Some(e) => JsonValue::String(e.clone()),
+                None => JsonValue::Null,
+            },
+        );
+        if let Some(raw) = &usage_raw_dump {
+            usage_obj.insert("raw".to_string(), JsonValue::String(raw.clone()));
+        }
+
+        let mut checks_obj = BTreeMap::new();
+        checks_obj.insert("agy_cli".to_string(), JsonValue::Object(agy_obj));
+        checks_obj.insert("byok_settings".to_string(), JsonValue::Object(byok_obj));
+        checks_obj.insert("auth".to_string(), JsonValue::Object(auth_obj));
+        checks_obj.insert("models".to_string(), JsonValue::Object(models_obj));
+        checks_obj.insert("usage".to_string(), JsonValue::Object(usage_obj));
+        checks_obj.insert("service".to_string(), service_info.to_json_value());
+
+        let mut root = BTreeMap::new();
+        root.insert("ready".to_string(), JsonValue::Bool(ready));
+        root.insert("exit_code".to_string(), JsonValue::Number(exit_code as f64));
+        root.insert("next_action".to_string(), JsonValue::String(next_action));
+        root.insert(
+            "human_interaction_required".to_string(),
+            JsonValue::Bool(human_interaction_required),
+        );
+        root.insert(
+            "human_hint".to_string(),
+            match &human_hint {
+                Some(h) => JsonValue::String(h.clone()),
+                None => JsonValue::Null,
+            },
+        );
+        root.insert(
+            "config_path".to_string(),
+            JsonValue::String(opts.config_path.display().to_string()),
+        );
+        root.insert(
+            "state_path".to_string(),
+            JsonValue::String(state_path.display().to_string()),
+        );
+        root.insert(
+            "lock_path".to_string(),
+            JsonValue::String(lock_path.display().to_string()),
+        );
+        root.insert("checks".to_string(), JsonValue::Object(checks_obj));
+
+        println!("{}", to_json_pretty(&JsonValue::Object(root)).trim_end());
+        return Ok(exit_code);
+    }
 
     println!("Running antigravity-firstping diagnostics...\n");
     println!("Config path : {}", opts.config_path.display());
     println!("State path  : {}", state_path.display());
     println!("Lock path   : {}", lock_path.display());
 
-    match client.agy_version() {
-        Ok(ver) => println!("[OK] agy CLI       : {}", ver),
-        Err(e) => {
-            ok = false;
-            println!("[FAIL] agy CLI     : {}", e);
-        }
+    if let Some(ref ver) = agy_version {
+        println!("[OK] agy CLI       : {}", ver);
+    } else if let Some(ref err) = agy_error {
+        println!("[FAIL] agy CLI     : {}", err);
     }
 
-    if check_cli_settings_byok() {
-        ok = false;
+    if byok_active {
         println!("[WARN] BYOK setting: `modelProvider: \"gemini\"` is enabled in ~/.gemini/antigravity-cli/settings.json");
     } else {
         println!("[OK] BYOK settings : subscription auth (not overridden by modelProvider)");
     }
 
-    if env::var_os("GEMINI_API_KEY")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-    {
+    if byok_env_present {
         println!("[INFO] GEMINI_API_KEY is exported in your shell; firstping strips it from `agy` child runs.");
     }
 
-    match client.check_auth() {
-        Ok(auth) if auth.logged_in => {
-            println!("[OK] Auth status   : {}", auth.detail);
-        }
-        Ok(auth) => {
-            ok = false;
-            println!("[FAIL] Auth status : {}", auth.detail);
-        }
-        Err(e) => {
-            ok = false;
-            println!("[FAIL] Auth status : {}", e);
-        }
+    if auth_skipped {
+        println!("[SKIP] Auth status : skipped");
+    } else if auth_ok {
+        println!(
+            "[OK] Auth status   : {}",
+            auth_detail.as_deref().unwrap_or("authenticated")
+        );
+    } else {
+        println!(
+            "[FAIL] Auth status : {}",
+            auth_detail.as_deref().unwrap_or("not authenticated")
+        );
     }
 
-    match client.list_models() {
-        Ok(models) => {
-            println!("[OK] Models found  : {}", models.len());
+    if !models_skipped {
+        if models_ok {
+            println!("[OK] Models found  : {}", models_count);
             for pool in ["gemini", "claude"] {
                 if cfg.should_track_pool(pool) {
-                    if let Some(spec) =
-                        select_cheapest_model(pool, &models, cfg.pool_models.get(pool))
-                    {
+                    if let Some(spec) = models_selected.get(pool) {
                         println!(
                             "     - {} cheapest: {} (effort={:?}, source={})",
                             pool, spec.model, spec.effort, spec.source
@@ -510,56 +884,64 @@ fn cmd_doctor(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
                     }
                 }
             }
-        }
-        Err(e) => {
-            println!("[WARN] `agy models`: {}", e);
-        }
-    }
-
-    let now = now_unix_secs();
-    match client.fetch_usage_raw() {
-        Ok(raw) => {
-            if dump_usage {
-                println!("\n--- Raw `agy usage --json` ---\n{}\n---", raw.trim());
-            }
-            match crate::parser::parse_usage_output(&raw, now) {
-                Ok(snap) => {
-                    println!("[OK] Weekly buckets: {}", snap.buckets.len());
-                    for (pool, b) in snap.buckets {
-                        let status_s = match b.end_time_utc {
-                            Some(ts) => format!(
-                                "active until {} (in {})",
-                                format_rfc3339_utc(ts),
-                                format_duration_human((ts - now).max(0))
-                            ),
-                            None => "no timer started yet".to_string(),
-                        };
-                        println!("     - {} ({}): {}", pool, b.bucket_id, status_s);
-                    }
-                }
-                Err(e) => {
-                    ok = false;
-                    println!("[FAIL] Parse usage : {:?}", e);
-                }
-            }
-        }
-        Err(e) => {
-            ok = false;
-            println!("[FAIL] Fetch usage : {}", e);
+        } else if let Some(ref err) = models_error {
+            println!("[WARN] `agy models`: {}", err);
         }
     }
 
-    if let Some(svc) = platform::query_systemd_summary() {
-        println!("[INFO] systemd --user: {}", svc);
+    if !usage_skipped {
+        if let Some(ref raw) = usage_raw_dump {
+            println!("\n--- Raw `agy usage --json` ---\n{}\n---", raw);
+        }
+        if usage_ok {
+            println!("[OK] Weekly buckets: {}", usage_buckets.len());
+            for b in &usage_buckets {
+                let status_s = match b.end_time_utc {
+                    Some(ts) => format!(
+                        "active until {} (in {})",
+                        format_rfc3339_utc(ts),
+                        format_duration_human((ts - now).max(0))
+                    ),
+                    None => "no timer started yet".to_string(),
+                };
+                println!("     - {} ({}): {}", b.pool, b.bucket_id, status_s);
+            }
+        } else if let Some(ref err) = usage_error {
+            println!("[FAIL] Usage check : {}", err);
+        }
     }
-    if let Some(linger) = platform::check_linger_status() {
+
+    if service_info.supported {
+        if service_info.installed {
+            println!(
+                "[INFO] systemd --user: installed (active={}, enabled={})",
+                service_info.active, service_info.enabled
+            );
+        } else if service_info.systemd_available {
+            println!("[INFO] systemd --user: not installed");
+        } else {
+            println!("[INFO] systemd --user: unavailable in this environment");
+        }
+    }
+    if let Some(ref linger) = service_info.linger {
         println!("[INFO] loginctl Linger: {}", linger);
     }
 
-    if ok {
-        Ok(0)
-    } else {
-        Ok(1)
+    println!("\nNext step: {}", human_next_step(&next_action, &human_hint));
+    Ok(exit_code)
+}
+
+fn human_next_step(next_action: &str, hint: &Option<String>) -> String {
+    if let Some(h) = hint {
+        return h.clone();
+    }
+    match next_action {
+        "install_agy" => "Install the official Antigravity CLI (`agy` v1.5.22+) and ensure it is on PATH.".to_string(),
+        "remove_byok" => "Remove `modelProvider` from ~/.gemini/antigravity-cli/settings.json.".to_string(),
+        "human_login" => "Run `antigravity-firstping login` (or `login --no-browser` over SSH).".to_string(),
+        "install_service" => "Run `antigravity-firstping service install` to enable automatic background startup.".to_string(),
+        "ready" => "Environment is ready. Run `antigravity-firstping status` to inspect timers or `antigravity-firstping run` to start.".to_string(),
+        _ => "Review the failing check above and re-run `antigravity-firstping doctor --dump-usage`.".to_string(),
     }
 }
 
@@ -599,6 +981,7 @@ fn cmd_config(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
 
 fn cmd_service(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
     let exe_path = env::current_exe().map_err(|e| format!("failed to resolve binary path: {}", e))?;
 
     match sub {
@@ -634,12 +1017,28 @@ fn cmd_service(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "status" => {
-            let msg = platform::systemd_service_status()?;
-            println!("{}", msg);
+            let mut as_json = false;
+            for a in rest {
+                match a.as_str() {
+                    "--json" => as_json = true,
+                    "-h" | "--help" => {
+                        println!("Usage: antigravity-firstping service status [--json]");
+                        return Ok(0);
+                    }
+                    other => return Err(format!("unknown flag '{}' for `service status`", other)),
+                }
+            }
+            if as_json {
+                let info = platform::query_service_info();
+                println!("{}", to_json_pretty(&info.to_json_value()).trim_end());
+            } else {
+                let msg = platform::systemd_service_status()?;
+                println!("{}", msg);
+            }
             Ok(0)
         }
         "-h" | "--help" => {
-            println!("Usage: antigravity-firstping service <install | uninstall | status | print>");
+            println!("Usage: antigravity-firstping service <install | uninstall | status [--json] | print>");
             Ok(0)
         }
         other => Err(format!("unknown `service` subcommand '{}'", other)),
@@ -657,20 +1056,22 @@ USAGE:
     antigravity-firstping [GLOBAL OPTIONS] <COMMAND> [ARGS]
 
 COMMANDS:
-    login [--no-browser]              Sign in via official `agy login`
-    run                               Run the zero-CPU sleep daemon in foreground
-    once [--dry-run] [--force-sync]   Execute one check/trigger cycle and exit
-    status [--refresh] [--json]       Show stored timers (0 server calls unless --refresh)
-    doctor [--dump-usage]             Check `agy`, auth, models, usage parser, and systemd
-    config <init [--force] | show>    Initialize or inspect config.json
-    service <install|uninstall|status|print>
-                                      Manage user-space systemd --user auto-start (Linux)
+    login [--no-browser]                    Sign in via official `agy login`
+    run                                     Run the zero-CPU sleep daemon in foreground
+    once [--dry-run] [--force-sync] [--json]
+                                            Execute one check/trigger cycle and exit
+    status [--refresh] [--json]             Show stored timers (0 server calls unless --refresh)
+    doctor [--dump-usage] [--json]          Check `agy`, auth, models, parser, and systemd
+                                            (exit: 0=ready, 2=login required, 3=agy missing, 4=BYOK)
+    config <init [--force] | show>          Initialize or inspect config.json
+    service <install|uninstall|status [--json]|print>
+                                            Manage user-space systemd --user auto-start (Linux)
 
 GLOBAL OPTIONS:
-    --config <PATH>                   Override config file path
-    --state-dir <PATH>                Override state/lock directory
-    -v, --verbose                     Enable debug logging
-    -V, --version                     Print version
-    -h, --help                        Print this help message"
+    --config <PATH>                         Override config file path
+    --state-dir <PATH>                      Override state/lock directory
+    -v, --verbose                           Enable debug logging
+    -V, --version                           Print version
+    -h, --help                              Print this help message"
     );
 }

@@ -295,3 +295,225 @@ fn doctor_config_service_print_and_lock_contention_work() {
     let err_text = String::from_utf8_lossy(&run_out.stderr);
     assert!(err_text.contains("already holding"));
 }
+
+#[test]
+fn doctor_json_reports_ready_login_missing_agy_and_byok_exit_codes() {
+    let usage = r#"{
+  "quota": {
+    "gemini-weekly": {
+      "remaining_fraction": 0.90,
+      "reset_time": "2030-01-01T00:00:00Z",
+      "reset_in_seconds": 600000
+    }
+  }
+}"#;
+    let sb = TestSandbox::new("doctor_json", usage);
+
+    // 1. Ready path (exit 0)
+    let out_ready = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "doctor",
+            "--json",
+            "--dump-usage",
+        ],
+        Some(&sb.root),
+    );
+    assert_eq!(out_ready.status.code(), Some(0));
+    let j_ready = parse_json(&String::from_utf8_lossy(&out_ready.stdout)).expect("doctor ready json");
+    assert_eq!(j_ready.get("ready").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        j_ready
+            .get("human_interaction_required")
+            .and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(j_ready.get("exit_code").and_then(JsonValue::as_i64), Some(0));
+    assert!(j_ready
+        .get("checks")
+        .and_then(|c| c.get("usage"))
+        .and_then(|u| u.get("raw"))
+        .and_then(JsonValue::as_str)
+        .is_some());
+
+    // 2. Unauthenticated path (exit 2, next_action = human_login)
+    let mock_unauth = sb.root.join("mock_unauth.sh");
+    fs::write(
+        &mock_unauth,
+        "#!/usr/bin/env bash\ncase \"${1:-}\" in\n  --version) echo \"agy 1.5.24\"; exit 0 ;;\n  login) echo \"not logged in\"; exit 1 ;;\n  *) exit 1 ;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&mock_unauth, PermissionsExt::from_mode(0o755)).unwrap();
+    let cfg_unauth = sb.root.join("cfg_unauth.json");
+    fs::write(
+        &cfg_unauth,
+        format!("{{\"agy_bin\":\"{}\"}}", mock_unauth.display()),
+    )
+    .unwrap();
+    let out_unauth = run_bin(
+        &[
+            "--config",
+            cfg_unauth.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ],
+        Some(&sb.root),
+    );
+    assert_eq!(out_unauth.status.code(), Some(2));
+    let j_unauth =
+        parse_json(&String::from_utf8_lossy(&out_unauth.stdout)).expect("doctor unauth json");
+    assert_eq!(
+        j_unauth.get("next_action").and_then(JsonValue::as_str),
+        Some("human_login")
+    );
+    assert_eq!(
+        j_unauth
+            .get("human_interaction_required")
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert!(j_unauth.get("human_hint").and_then(JsonValue::as_str).is_some());
+
+    // 3. Missing agy binary (exit 3, next_action = install_agy)
+    let cfg_missing = sb.root.join("cfg_missing.json");
+    fs::write(
+        &cfg_missing,
+        format!(
+            "{{\"agy_bin\":\"{}\"}}",
+            sb.root.join("nonexistent-agy-bin").display()
+        ),
+    )
+    .unwrap();
+    let out_missing = run_bin(
+        &[
+            "--config",
+            cfg_missing.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ],
+        Some(&sb.root),
+    );
+    assert_eq!(out_missing.status.code(), Some(3));
+    let j_missing =
+        parse_json(&String::from_utf8_lossy(&out_missing.stdout)).expect("doctor missing json");
+    assert_eq!(
+        j_missing.get("next_action").and_then(JsonValue::as_str),
+        Some("install_agy")
+    );
+
+    // 4. BYOK modelProvider conflict (exit 4, next_action = remove_byok)
+    let agy_cfg_dir = sb.root.join(".gemini").join("antigravity-cli");
+    fs::create_dir_all(&agy_cfg_dir).unwrap();
+    fs::write(
+        agy_cfg_dir.join("settings.json"),
+        r#"{"modelProvider":"gemini"}"#,
+    )
+    .unwrap();
+    let out_byok = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "doctor",
+            "--json",
+        ],
+        Some(&sb.root),
+    );
+    assert_eq!(out_byok.status.code(), Some(4));
+    let j_byok = parse_json(&String::from_utf8_lossy(&out_byok.stdout)).expect("doctor byok json");
+    assert_eq!(
+        j_byok.get("next_action").and_then(JsonValue::as_str),
+        Some("remove_byok")
+    );
+}
+
+#[test]
+fn once_json_and_service_status_json_emit_valid_schemas() {
+    let usage = r#"{
+  "quota": {
+    "gemini-weekly": {
+      "remaining_fraction": 1.0,
+      "reset_time": null,
+      "reset_in_seconds": 0
+    }
+  }
+}"#;
+    let sb = TestSandbox::new("once_svc_json", usage);
+
+    let dry_out = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "once",
+            "--dry-run",
+            "--json",
+        ],
+        Some(&sb.root),
+    );
+    assert!(dry_out.status.success());
+    let j_dry = parse_json(&String::from_utf8_lossy(&dry_out.stdout)).expect("once dry json");
+    assert_eq!(j_dry.get("dry_run").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        j_dry.get("usage_fetches").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(j_dry.get("pings_sent").and_then(JsonValue::as_i64), Some(0));
+
+    let live_out = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "once",
+            "--json",
+        ],
+        Some(&sb.root),
+    );
+    assert!(live_out.status.success());
+    let j_live = parse_json(&String::from_utf8_lossy(&live_out.stdout)).expect("once live json");
+    assert_eq!(
+        j_live.get("dry_run").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert_eq!(j_live.get("pings_sent").and_then(JsonValue::as_i64), Some(1));
+    assert!(j_live
+        .get("next_wakeup_utc")
+        .and_then(JsonValue::as_str)
+        .is_some());
+
+    let svc_out = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "service",
+            "status",
+            "--json",
+        ],
+        Some(&sb.root),
+    );
+    assert!(svc_out.status.success());
+    let j_svc =
+        parse_json(&String::from_utf8_lossy(&svc_out.stdout)).expect("service status json");
+    assert_eq!(
+        j_svc.get("supported").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        j_svc.get("installed").and_then(JsonValue::as_bool),
+        Some(false)
+    );
+    assert!(j_svc.get("unit_path").and_then(JsonValue::as_str).is_some());
+}

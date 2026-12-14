@@ -1,0 +1,88 @@
+name: Release
+
+# Builds static Linux musl binaries on a version tag (or manual dispatch)
+# and attaches tarballs + SHA256SUMS.txt to a GitHub Release.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish static Linux binaries
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install musl cross-compilation tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+
+      - name: Set up Rust toolchain with musl targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="dev-$(git rev-parse --short HEAD)"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run test suite
+        shell: bash
+        run: cargo test --all-targets --locked
+
+      - name: Build static Linux x86_64 and aarch64 binaries
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p dist
+
+          for target_pair in "x86_64-unknown-linux-musl:x86_64" "aarch64-unknown-linux-musl:aarch64"; do
+            rust_target="${target_pair%%:*}"
+            arch_label="${target_pair##*:}"
+            cargo build --release --locked --target "${rust_target}"
+
+            stage="dist/stage-${arch_label}"
+            mkdir -p "${stage}"
+            cp "target/${rust_target}/release/antigravity-firstping" "${stage}/antigravity-firstping"
+            chmod 0755 "${stage}/antigravity-firstping"
+            tar -C "${stage}" -czf "dist/antigravity-firstping-${TAG}-linux-${arch_label}.tar.gz" antigravity-firstping
+            rm -rf "${stage}"
+          done
+
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          gh release create "${TAG}" \
+            dist/*.tar.gz \
+            dist/SHA256SUMS.txt \
+            --title "antigravity-firstping ${TAG}" \
+            --generate-notes \
+            --latest
