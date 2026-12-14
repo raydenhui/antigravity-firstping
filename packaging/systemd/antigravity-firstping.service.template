@@ -9,8 +9,6 @@ ExecStart={{EXEC_START}}
 Restart=on-failure
 RestartSec=10
 {{ENVIRONMENT_LINES}}
-MemoryHigh=16M
-CPUQuota=5%
 
 [Install]
 WantedBy=default.target

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 
@@ -304,14 +304,13 @@ impl AppState {
 
         let payload = to_json_pretty(&self.to_json_value());
         {
-            let mut f = File::create(&tmp_path).map_err(|e| {
+            let mut f = platform::create_file_0600(&tmp_path).map_err(|e| {
                 format!(
                     "failed to create temp state file '{}': {}",
                     tmp_path.display(),
                     e
                 )
             })?;
-            let _ = platform::set_mode_0600(&tmp_path);
             if let Err(e) = f.write_all(payload.as_bytes()) {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(format!(

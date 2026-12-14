@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::json::{parse_json, to_json_pretty, JsonValue};
@@ -349,9 +350,12 @@ impl Config {
             })?;
         }
         let content = to_json_pretty(&self.to_json_value());
-        fs::write(path, content)
+        let mut f = platform::create_file_0600(path)
             .map_err(|e| format!("failed to write config '{}': {}", path.display(), e))?;
-        let _ = platform::set_mode_0600(path);
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("failed to write config '{}': {}", path.display(), e))?;
+        f.sync_all()
+            .map_err(|e| format!("failed to fsync config '{}': {}", path.display(), e))?;
         Ok(())
     }
 

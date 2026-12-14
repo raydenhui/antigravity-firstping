@@ -1003,10 +1003,12 @@ fn cmd_service(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
                 Config::default().save_pretty(&opts.config_path)?;
                 println!("Created default config at {}", opts.config_path.display());
             }
+            let (cfg, _) = Config::load_or_default(&opts.config_path)?;
             let msg = platform::install_systemd_service(
                 &exe_path,
                 &opts.config_path,
                 &opts.state_dir,
+                &cfg.agy_bin,
             )?;
             println!("{}", msg);
             Ok(0)
