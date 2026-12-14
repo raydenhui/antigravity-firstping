@@ -1,0 +1,16 @@
+[package]
+name = "antigravity-firstping"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-lightweight user-space daemon that triggers the first minimal Antigravity prompt right after each weekly quota window expires."
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

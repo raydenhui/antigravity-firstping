@@ -1,0 +1,16 @@
+[Unit]
+Description=Antigravity FirstPing - Weekly Quota Reset Trigger
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart={{EXEC_START}}
+Restart=on-failure
+RestartSec=10
+{{ENVIRONMENT_LINES}}
+MemoryHigh=16M
+CPUQuota=5%
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,17 @@
+{
+  "agy_bin": "agy",
+  "pools": [],
+  "pool_models": {},
+  "prompt": "Reply with only: ok",
+  "safety_buffer_secs": 15,
+  "post_ping_sync_delay_secs": 5,
+  "min_usage_fetch_interval_secs": 86400,
+  "min_ping_interval_secs": 21600,
+  "command_timeout_secs": 60,
+  "max_retries": 3,
+  "retry_backoff_secs": [30, 120, 300],
+  "error_cooldown_secs": 3600,
+  "log_file": null,
+  "webhook_url": null,
+  "webhook_events": ["ping_success", "error", "auth_required"]
+}

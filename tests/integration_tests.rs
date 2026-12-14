@@ -1,0 +1,297 @@
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use antigravity_firstping::json::{parse_json, JsonValue};
+use antigravity_firstping::platform::ProcessLock;
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_antigravity-firstping")
+}
+
+struct TestSandbox {
+    root: PathBuf,
+    call_log: PathBuf,
+    config_path: PathBuf,
+    state_dir: PathBuf,
+}
+
+impl TestSandbox {
+    fn new(name: &str, usage_json: &str) -> Self {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("firstping_it_{}_{}", name, uniq));
+        fs::create_dir_all(&root).unwrap();
+
+        let mock_agy = root.join("mock_agy.sh");
+        let call_log = root.join("agy_calls.log");
+        let usage_file = root.join("mock_usage.json");
+        let config_path = root.join("config.json");
+        let state_dir = root.join("state");
+
+        fs::write(&usage_file, usage_json).unwrap();
+
+        let script = format!(
+            r#"#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "{log}"
+case "${{1:-}}" in
+  --version)
+    echo "agy 1.5.24"
+    exit 0
+    ;;
+  login)
+    if [[ "${{2:-}}" == "--status" ]]; then
+      echo "Logged in as test@gmail.com (Google AI Pro)"
+      exit 0
+    fi
+    exit 0
+    ;;
+  models)
+    cat <<'MODELS'
+gemini-4-neon-xhigh       Gemini 4 Neon (XHigh)
+gemini-4-hydrogen-medium  Gemini 4 Hydrogen (Medium)
+gemini-4-hydrogen-low     Gemini 4 Hydrogen (Low)
+gemini-pro-orchestrator   Orchestrator (Carbon)
+claude-sonnet-5-5         Claude Sonnet 5.5
+MODELS
+    exit 0
+    ;;
+  usage)
+    cat "{usage}"
+    exit 0
+    ;;
+  -p)
+    # Verify billing safety flags are present
+    if [[ "$*" != *"useG1Credits"* ]] || [[ "$*" != *"--disable-slash-commands"* ]]; then
+      echo '{{"status":"ERROR","error":"missing safety flags"}}'
+      exit 1
+    fi
+    echo '{{"conversation_id":"conv-it-001","status":"SUCCESS","response":"ok","usage":{{"total_tokens":42}}}}'
+    exit 0
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 2
+    ;;
+esac
+"#,
+            log = call_log.display(),
+            usage = usage_file.display(),
+        );
+        fs::write(&mock_agy, script).unwrap();
+        fs::set_permissions(&mock_agy, PermissionsExt::from_mode(0o755)).unwrap();
+
+        let cfg = format!(
+            r#"{{
+  "agy_bin": "{}",
+  "pools": [],
+  "prompt": "Reply with only: ok",
+  "safety_buffer_secs": 15,
+  "post_ping_sync_delay_secs": 1,
+  "min_usage_fetch_interval_secs": 86400,
+  "min_ping_interval_secs": 21600,
+  "command_timeout_secs": 30
+}}"#,
+            mock_agy.display()
+        );
+        fs::write(&config_path, cfg).unwrap();
+
+        Self {
+            root,
+            call_log,
+            config_path,
+            state_dir,
+        }
+    }
+
+    fn read_calls(&self) -> Vec<String> {
+        fs::read_to_string(&self.call_log)
+            .unwrap_or_default()
+            .lines()
+            .map(|s| s.to_string())
+            .collect()
+    }
+}
+
+impl Drop for TestSandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn run_bin(args: &[&str], env_home: Option<&Path>) -> std::process::Output {
+    let mut cmd = Command::new(bin_path());
+    cmd.args(args);
+    cmd.env_remove("GEMINI_API_KEY");
+    if let Some(h) = env_home {
+        cmd.env("HOME", h);
+    }
+    cmd.output().expect("execute binary")
+}
+
+#[test]
+fn end_to_end_cold_start_no_timer_pings_and_subsequent_check_makes_zero_calls() {
+    let usage = r#"{
+  "quota": {
+    "gemini-weekly": {
+      "remaining_fraction": 1.0,
+      "reset_time": null,
+      "reset_in_seconds": 0
+    }
+  }
+}"#;
+    let sb = TestSandbox::new("cold_no_timer", usage);
+
+    let out1 = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "once",
+        ],
+        Some(&sb.root),
+    );
+    assert!(
+        out1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+
+    let calls1 = sb.read_calls();
+    assert_eq!(
+        calls1.iter().filter(|l| l.starts_with("usage ")).count(),
+        1,
+        "must call agy usage once on cold start: {:?}",
+        calls1
+    );
+    assert_eq!(
+        calls1.iter().filter(|l| l.starts_with("-p ")).count(),
+        1,
+        "must fire minimal ping once when no timer active: {:?}",
+        calls1
+    );
+    let ping_line = calls1.iter().find(|l| l.starts_with("-p ")).unwrap();
+    assert!(ping_line.contains("--model gemini-4-hydrogen-low"));
+    assert!(ping_line.contains("useG1Credits"));
+
+    // Clear call log and run `once` + `status --json` immediately after:
+    // Both must make ZERO server/agy calls!
+    fs::write(&sb.call_log, "").unwrap();
+    let out2 = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "once",
+        ],
+        Some(&sb.root),
+    );
+    assert!(out2.status.success());
+
+    let st_out = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "status",
+            "--json",
+        ],
+        Some(&sb.root),
+    );
+    assert!(st_out.status.success());
+    let parsed = parse_json(&String::from_utf8_lossy(&st_out.stdout)).expect("valid status json");
+    assert_eq!(
+        parsed
+            .get("state")
+            .and_then(|s| s.get("needs_usage_sync"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(sb.read_calls().len(), 0, "must make 0 agy calls while pending");
+}
+
+#[test]
+fn doctor_config_service_print_and_lock_contention_work() {
+    let usage = r#"{
+  "quota": {
+    "gemini-weekly": {
+      "remaining_fraction": 0.90,
+      "reset_time": "2030-01-01T00:00:00Z",
+      "reset_in_seconds": 600000
+    }
+  }
+}"#;
+    let sb = TestSandbox::new("doctor_cfg", usage);
+
+    let doc_out = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "doctor",
+            "--dump-usage",
+        ],
+        Some(&sb.root),
+    );
+    assert!(
+        doc_out.status.success(),
+        "doctor stdout={} stderr={}",
+        String::from_utf8_lossy(&doc_out.stdout),
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(doc_stdout.contains("[OK] agy CLI"));
+    assert!(doc_stdout.contains("gemini-4-hydrogen-low"));
+
+    // config init into a fresh path
+    let new_cfg = sb.root.join("new_cfg.json");
+    let cfg_out = run_bin(
+        &["--config", new_cfg.to_str().unwrap(), "config", "init"],
+        Some(&sb.root),
+    );
+    assert!(cfg_out.status.success());
+    assert!(new_cfg.exists());
+
+    // service print outputs systemd unit
+    let svc_out = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "service",
+            "print",
+        ],
+        Some(&sb.root),
+    );
+    assert!(svc_out.status.success());
+    let svc_text = String::from_utf8_lossy(&svc_out.stdout);
+    assert!(svc_text.contains("Restart=on-failure"));
+    assert!(svc_text.contains("WantedBy=default.target"));
+
+    // Lock contention: hold run.lock and ensure `run` rejects second instance
+    let lock_path = sb.state_dir.join("run.lock");
+    let _held = ProcessLock::acquire(&lock_path).unwrap();
+    let run_out = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "run",
+        ],
+        Some(&sb.root),
+    );
+    assert!(!run_out.status.success());
+    let err_text = String::from_utf8_lossy(&run_out.stderr);
+    assert!(err_text.contains("already holding"));
+}
