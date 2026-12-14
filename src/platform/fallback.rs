@@ -103,6 +103,18 @@ pub fn query_systemd_summary() -> Option<String> {
     None
 }
 
+pub fn query_service_info() -> crate::platform::ServiceInfo {
+    crate::platform::ServiceInfo {
+        supported: false,
+        systemd_available: false,
+        unit_path: None,
+        installed: false,
+        active: "unsupported".to_string(),
+        enabled: "unsupported".to_string(),
+        linger: None,
+    }
+}
+
 pub fn check_linger_status() -> Option<String> {
     None
 }
