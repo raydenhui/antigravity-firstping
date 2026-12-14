@@ -229,6 +229,50 @@ fn quote_systemd_arg(arg: &str) -> String {
     }
 }
 
+/// Builds a deduplicated `PATH` string ensuring `exe_path`'s directory and `~/.local/bin` are included.
+pub fn build_service_path_env(exe_path: &Path, current_path: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |dir: String| {
+        if !dir.is_empty() && !entries.iter().any(|existing| existing == &dir) {
+            entries.push(dir);
+        }
+    };
+
+    if let Some(parent) = exe_path.parent() {
+        let s = parent.display().to_string();
+        push_unique(s);
+    }
+    push_unique(home_dir().join(".local").join("bin").display().to_string());
+
+    let has_current = current_path.map(|s| !s.trim().is_empty()).unwrap_or(false);
+    if let Some(p) = current_path {
+        for part in p.split(':') {
+            push_unique(part.to_string());
+        }
+    }
+    if !has_current {
+        for fallback in ["/usr/local/bin", "/usr/bin", "/bin"] {
+            push_unique(fallback.to_string());
+        }
+    }
+
+    entries.join(":")
+}
+
+/// Checks whether `bin` resolves to an existing regular file under `path_env`.
+pub fn resolve_in_path(bin: &str, path_env: &str) -> bool {
+    if bin.is_empty() {
+        return false;
+    }
+    if bin.contains('/') {
+        return Path::new(bin).is_file();
+    }
+    path_env
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .any(|d| Path::new(d).join(bin).is_file())
+}
+
 pub fn render_systemd_unit(
     exe_path: &Path,
     config_path: &Path,
@@ -242,12 +286,11 @@ pub fn render_systemd_unit(
         quote_systemd_arg(&state_dir.display().to_string())
     );
 
+    let effective_path = build_service_path_env(exe_path, path_env);
     let mut env_lines = Vec::new();
-    if let Some(p) = path_env {
-        if !p.is_empty() {
-            let escaped = p.replace('\\', "\\\\").replace('"', "\\\"");
-            env_lines.push(format!("Environment=\"PATH={}\"", escaped));
-        }
+    if !effective_path.is_empty() {
+        let escaped = effective_path.replace('\\', "\\\\").replace('"', "\\\"");
+        env_lines.push(format!("Environment=\"PATH={}\"", escaped));
     }
     env_lines.push("PassEnvironment=DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR DISPLAY".to_string());
 
@@ -261,6 +304,7 @@ pub fn install_systemd_service(
     exe_path: &Path,
     config_path: &Path,
     state_dir: &Path,
+    agy_bin: &str,
 ) -> Result<String, String> {
     let unit_path = systemd_unit_path();
     if let Some(parent) = unit_path.parent() {
@@ -273,15 +317,23 @@ pub fn install_systemd_service(
         })?;
     }
     let path_env = env::var("PATH").ok();
+    let effective_path = build_service_path_env(exe_path, path_env.as_deref());
     let unit_content =
         render_systemd_unit(exe_path, config_path, state_dir, path_env.as_deref());
     fs::write(&unit_path, unit_content)
         .map_err(|e| format!("failed to write '{}': {}", unit_path.display(), e))?;
 
     run_systemctl(&["--user", "daemon-reload"])?;
-    run_systemctl(&["--user", "enable", "--now", SYSTEMD_UNIT_NAME])?;
+    run_systemctl(&["--user", "enable", SYSTEMD_UNIT_NAME])?;
+    run_systemctl(&["--user", "restart", SYSTEMD_UNIT_NAME])?;
 
     let mut msg = format!("Installed and started {}", unit_path.display());
+    if !resolve_in_path(agy_bin, &effective_path) {
+        msg.push_str(&format!(
+            "\nWarning: '{}' was not found in the service PATH ({}). Ensure `agy` is installed there or set `agy_bin` in config.json.",
+            agy_bin, effective_path
+        ));
+    }
     if let Some(linger) = check_linger_status() {
         if linger != "yes" {
             let user = env::var("USER").unwrap_or_else(|_| "<user>".to_string());
@@ -447,17 +499,47 @@ mod tests {
     }
 
     #[test]
-    fn renders_systemd_unit_with_paths_and_limits() {
+    fn renders_systemd_unit_with_paths_and_safe_defaults() {
+        let local_bin = home_dir().join(".local").join("bin").display().to_string();
         let rendered = render_systemd_unit(
-            Path::new("/home/user/.local/bin/antigravity-firstping"),
+            Path::new("/opt/firstping/antigravity-firstping"),
             Path::new("/home/user/.config/antigravity-firstping/config.json"),
             Path::new("/home/user/.local/state/antigravity-firstping"),
-            Some("/home/user/.local/bin:/usr/bin"),
+            Some("/usr/bin"),
         );
-        assert!(rendered.contains("ExecStart=/home/user/.local/bin/antigravity-firstping run"));
+        assert!(rendered.contains("ExecStart=/opt/firstping/antigravity-firstping run"));
         assert!(rendered.contains("Restart=on-failure"));
         assert!(rendered.contains("WantedBy=default.target"));
-        assert!(rendered.contains("MemoryHigh=16M"));
-        assert!(rendered.contains("Environment=\"PATH=/home/user/.local/bin:/usr/bin\""));
+        assert!(!rendered.contains("MemoryHigh=16M"));
+        assert!(!rendered.contains("CPUQuota=5%"));
+        assert!(rendered.contains(&format!(
+            "Environment=\"PATH=/opt/firstping:{}:/usr/bin\"",
+            local_bin
+        )));
+    }
+
+    #[test]
+    fn build_service_path_env_deduplicates_and_resolves_bins() {
+        let local_bin = home_dir().join(".local").join("bin").display().to_string();
+        let built = build_service_path_env(
+            Path::new("/custom/bin/antigravity-firstping"),
+            Some(&format!("/usr/bin:/custom/bin:{}:/usr/bin", local_bin)),
+        );
+        let parts: Vec<&str> = built.split(':').collect();
+        assert_eq!(parts, vec!["/custom/bin", local_bin.as_str(), "/usr/bin"]);
+
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("firstping_path_resolve_{}", uniq));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_agy = dir.join("agy");
+        fs::write(&fake_agy, "#!/bin/sh\n").unwrap();
+
+        assert!(resolve_in_path("agy", &format!("/usr/bin:{}", dir.display())));
+        assert!(resolve_in_path(fake_agy.to_str().unwrap(), "/usr/bin"));
+        assert!(!resolve_in_path("definitely-missing-agy-bin", "/usr/bin"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

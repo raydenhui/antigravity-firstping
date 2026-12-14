@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 use crate::json::JsonValue;
@@ -69,4 +70,32 @@ pub fn set_mode_0600(path: &Path) -> Result<(), String> {
         let _ = path;
         Ok(())
     }
+}
+
+fn open_0600(path: &Path, append: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Atomically creates or truncates a file with `0600` mode on Unix so secrets are never world-readable.
+pub fn create_file_0600(path: &Path) -> std::io::Result<File> {
+    let file = open_0600(path, false)?;
+    let _ = set_mode_0600(path);
+    Ok(file)
+}
+
+/// Opens a file for appending, creating it with `0600` mode on Unix if missing.
+pub fn open_append_0600(path: &Path) -> std::io::Result<File> {
+    open_0600(path, true)
 }

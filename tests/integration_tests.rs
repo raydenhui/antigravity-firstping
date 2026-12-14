@@ -29,6 +29,7 @@ impl TestSandbox {
 
         let mock_agy = root.join("mock_agy.sh");
         let call_log = root.join("agy_calls.log");
+        let ping_pwd = root.join("ping_pwd.txt");
         let usage_file = root.join("mock_usage.json");
         let config_path = root.join("config.json");
         let state_dir = root.join("state");
@@ -36,8 +37,8 @@ impl TestSandbox {
         fs::write(&usage_file, usage_json).unwrap();
 
         let script = format!(
-            r#"#!/usr/bin/env bash
-set -euo pipefail
+            r#"#!/bin/sh
+set -eu
 echo "$*" >> "{log}"
 case "${{1:-}}" in
   --version)
@@ -45,7 +46,8 @@ case "${{1:-}}" in
     exit 0
     ;;
   login)
-    if [[ "${{2:-}}" == "--status" ]]; then
+    if [ "${{2:-}}" = "--status" ]; then
+      echo "W1215 01:25:51.043173       1 composite_token_storage.go:699] Failed to load stored token from keyring, falling back to file: The name org.freedesktop.secrets was not provided by any .service files" >&2
       echo "Logged in as test@gmail.com (Google AI Pro)"
       exit 0
     fi
@@ -67,10 +69,14 @@ MODELS
     ;;
   -p)
     # Verify billing safety flags are present
-    if [[ "$*" != *"useG1Credits"* ]] || [[ "$*" != *"--disable-slash-commands"* ]]; then
-      echo '{{"status":"ERROR","error":"missing safety flags"}}'
-      exit 1
-    fi
+    case "$*" in
+      *useG1Credits*--disable-slash-commands*|*--disable-slash-commands*useG1Credits*) ;;
+      *)
+        echo '{{"status":"ERROR","error":"missing safety flags"}}'
+        exit 1
+        ;;
+    esac
+    pwd > "{ping_pwd}"
     echo '{{"conversation_id":"conv-it-001","status":"SUCCESS","response":"ok","usage":{{"total_tokens":42}}}}'
     exit 0
     ;;
@@ -82,6 +88,7 @@ esac
 "#,
             log = call_log.display(),
             usage = usage_file.display(),
+            ping_pwd = ping_pwd.display(),
         );
         fs::write(&mock_agy, script).unwrap();
         fs::set_permissions(&mock_agy, PermissionsExt::from_mode(0o755)).unwrap();
@@ -179,6 +186,14 @@ fn end_to_end_cold_start_no_timer_pings_and_subsequent_check_makes_zero_calls() 
     let ping_line = calls1.iter().find(|l| l.starts_with("-p ")).unwrap();
     assert!(ping_line.contains("--model gemini-4-hydrogen-low"));
     assert!(ping_line.contains("useG1Credits"));
+    let ping_cwd = fs::read_to_string(sb.root.join("ping_pwd.txt")).expect("ping_pwd recorded");
+    assert!(
+        ping_cwd.trim().ends_with("ping-workdir"),
+        "expected isolated ping-workdir, got: {}",
+        ping_cwd.trim()
+    );
+    let log_text = fs::read_to_string(sb.state_dir.join("firstping.log")).expect("default log file");
+    assert!(!log_text.trim().is_empty());
 
     // Clear call log and run `once` + `status --json` immediately after:
     // Both must make ZERO server/agy calls!
@@ -215,6 +230,25 @@ fn end_to_end_cold_start_no_timer_pings_and_subsequent_check_makes_zero_calls() 
             .and_then(JsonValue::as_bool),
         Some(true)
     );
+    assert!(parsed
+        .get("log_path")
+        .and_then(JsonValue::as_str)
+        .map(|s| !s.is_empty())
+        .unwrap_or(false));
+    assert!(parsed
+        .get("last_usage_fetch_utc")
+        .and_then(JsonValue::as_str)
+        .is_some());
+    assert!(parsed
+        .get("next_wakeup_utc")
+        .and_then(JsonValue::as_str)
+        .is_some());
+    assert!(parsed
+        .get("pools")
+        .and_then(|p| p.get("gemini"))
+        .and_then(|g| g.get("end_time_utc"))
+        .and_then(JsonValue::as_str)
+        .is_some());
     assert_eq!(sb.read_calls().len(), 0, "must make 0 agy calls while pending");
 }
 
@@ -277,6 +311,10 @@ fn doctor_config_service_print_and_lock_contention_work() {
     let svc_text = String::from_utf8_lossy(&svc_out.stdout);
     assert!(svc_text.contains("Restart=on-failure"));
     assert!(svc_text.contains("WantedBy=default.target"));
+    assert!(!svc_text.contains("MemoryHigh=16M"));
+    assert!(!svc_text.contains("CPUQuota=5%"));
+    assert!(svc_text.contains("Environment=\"PATH="));
+    assert!(svc_text.contains(".local/bin"));
 
     // Lock contention: hold run.lock and ensure `run` rejects second instance
     let lock_path = sb.state_dir.join("run.lock");
@@ -338,12 +376,20 @@ fn doctor_json_reports_ready_login_missing_agy_and_byok_exit_codes() {
         .and_then(|u| u.get("raw"))
         .and_then(JsonValue::as_str)
         .is_some());
+    let auth_detail = j_ready
+        .get("checks")
+        .and_then(|c| c.get("auth"))
+        .and_then(|a| a.get("detail"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    assert!(auth_detail.contains("Logged in as test@gmail.com"));
+    assert!(!auth_detail.contains("falling back to file"));
 
     // 2. Unauthenticated path (exit 2, next_action = human_login)
     let mock_unauth = sb.root.join("mock_unauth.sh");
     fs::write(
         &mock_unauth,
-        "#!/usr/bin/env bash\ncase \"${1:-}\" in\n  --version) echo \"agy 1.5.24\"; exit 0 ;;\n  login) echo \"not logged in\"; exit 1 ;;\n  *) exit 1 ;;\nesac\n",
+        "#!/bin/sh\ncase \"${1:-}\" in\n  --version) echo \"agy 1.5.24\"; exit 0 ;;\n  login) echo \"not logged in\"; exit 1 ;;\n  *) exit 1 ;;\nesac\n",
     )
     .unwrap();
     fs::set_permissions(&mock_unauth, PermissionsExt::from_mode(0o755)).unwrap();
@@ -468,6 +514,10 @@ fn once_json_and_service_status_json_emit_valid_schemas() {
         Some(1)
     );
     assert_eq!(j_dry.get("pings_sent").and_then(JsonValue::as_i64), Some(0));
+    assert!(
+        !sb.state_dir.join("firstping.log").exists(),
+        "dry-run must not create firstping.log"
+    );
 
     let live_out = run_bin(
         &[

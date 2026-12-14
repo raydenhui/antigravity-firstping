@@ -73,6 +73,16 @@ impl Sleeper {
     }
 }
 
+pub fn build_service_path_env(exe_path: &Path, current_path: Option<&str>) -> String {
+    let _ = exe_path;
+    current_path.unwrap_or("").to_string()
+}
+
+pub fn resolve_in_path(bin: &str, path_env: &str) -> bool {
+    let _ = (bin, path_env);
+    false
+}
+
 pub fn render_systemd_unit(
     _exe_path: &Path,
     _config_path: &Path,
@@ -87,6 +97,7 @@ pub fn install_systemd_service(
     _exe_path: &Path,
     _config_path: &Path,
     _state_dir: &Path,
+    _agy_bin: &str,
 ) -> Result<String, String> {
     Err("systemd --user service management is supported on Linux only (macOS launchd and Windows Task Scheduler coming next).".to_string())
 }

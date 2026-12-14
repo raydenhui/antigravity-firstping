@@ -94,7 +94,7 @@ impl<'a, C: AgyClient, K: Clock, D: Delay, N: Notifier> Scheduler<'a, C, K, D, N
             || self.state.needs_usage_sync
             || has_stale_expiry;
 
-        let retry_ready = self.any_sync_retry_ready(now);
+        let retry_ready = self.sync_retry_ready(now);
 
         if (force_sync || (initial_or_deferred_sync && self.can_fetch_usage(now)))
             && (force_sync || retry_ready)
@@ -239,6 +239,14 @@ impl<'a, C: AgyClient, K: Clock, D: Delay, N: Notifier> Scheduler<'a, C, K, D, N
                             pool_name, err
                         ));
                     }
+                    if matches!(err, AgyError::InvalidModel(_))
+                        && self.state.discovered_models.remove(&pool_name).is_some()
+                    {
+                        self.logger.warn(&format!(
+                            "invalidated cached model for pool '{}' after InvalidModel error",
+                            pool_name
+                        ));
+                    }
                     self.record_pool_failure(&pool_name, now, err.message().to_string());
                 }
             }
@@ -264,9 +272,7 @@ impl<'a, C: AgyClient, K: Clock, D: Delay, N: Notifier> Scheduler<'a, C, K, D, N
                             err
                         ));
                         self.state.needs_usage_sync = true;
-                        if let Some(first_pool) = self.first_tracked_pool_name() {
-                            self.record_pool_failure(&first_pool, post_wait_now, err.message().to_string());
-                        }
+                        let _ = self.record_sync_failure(post_wait_now, &err);
                     }
                 }
             } else {
@@ -302,31 +308,11 @@ impl<'a, C: AgyClient, K: Clock, D: Delay, N: Notifier> Scheduler<'a, C, K, D, N
         })
     }
 
-    fn any_sync_retry_ready(&self, now: i64) -> bool {
-        if self.state.pools.is_empty() {
-            return self
-                .state
-                .init_next_retry_utc
-                .map(|t| now >= t)
-                .unwrap_or(true);
-        }
-        // Only block initial/deferred sync if all tracked pools are in retry backoff.
-        let mut any_in_backoff = false;
-        let mut any_ready = false;
-        for (name, p) in &self.state.pools {
-            if !self.config.should_track_pool(name) {
-                continue;
-            }
-            if let Some(retry_at) = p.next_retry_utc {
-                any_in_backoff = true;
-                if now >= retry_at {
-                    any_ready = true;
-                }
-            } else {
-                any_ready = true;
-            }
-        }
-        !any_in_backoff || any_ready
+    fn sync_retry_ready(&self, now: i64) -> bool {
+        self.state
+            .sync_next_retry_utc
+            .map(|t| now >= t)
+            .unwrap_or(true)
     }
 
     fn sync_from_server(&mut self, now: i64, dry_run: bool) -> Result<(), AgyError> {
@@ -338,23 +324,28 @@ impl<'a, C: AgyClient, K: Clock, D: Delay, N: Notifier> Scheduler<'a, C, K, D, N
             return Err(AgyError::AuthRequired(auth.detail));
         }
 
-        // Discover cheapest models once (or when missing) before querying usage.
-        if self.state.discovered_models.is_empty() {
-            match self.client.list_models() {
-                Ok(models) => {
-                    for pool in ["gemini", "claude"] {
-                        let ov = self.config.pool_models.get(pool);
-                        if let Some(spec) = select_cheapest_model(pool, &models, ov) {
-                            self.state.discovered_models.insert(pool.to_string(), spec);
-                        }
+        // Refresh cheapest model selection on server syncs while preserving cache on transient failures.
+        match self.client.list_models() {
+            Ok(models) => {
+                let mut target_pools: Vec<String> =
+                    vec!["gemini".to_string(), "claude".to_string()];
+                for p in &self.config.pools {
+                    if !target_pools.iter().any(|existing| existing == p) {
+                        target_pools.push(p.clone());
                     }
                 }
-                Err(err) => {
-                    self.logger.warn(&format!(
-                        "could not list `agy models` (will use defaults if needed): {}",
-                        err
-                    ));
+                for pool in target_pools {
+                    let ov = self.config.pool_models.get(&pool);
+                    if let Some(spec) = select_cheapest_model(&pool, &models, ov) {
+                        self.state.discovered_models.insert(pool, spec);
+                    }
                 }
+            }
+            Err(err) => {
+                self.logger.warn(&format!(
+                    "could not list `agy models` (will use defaults if needed): {}",
+                    err
+                ));
             }
         }
 
@@ -367,8 +358,9 @@ impl<'a, C: AgyClient, K: Clock, D: Delay, N: Notifier> Scheduler<'a, C, K, D, N
         if !dry_run {
             self.state.last_usage_fetch_utc = Some(now);
             self.state.needs_usage_sync = false;
-            self.state.init_consecutive_failures = 0;
-            self.state.init_next_retry_utc = None;
+            self.state.sync_consecutive_failures = 0;
+            self.state.sync_next_retry_utc = None;
+            self.state.sync_last_error = None;
         }
 
         for (pool_name, bucket) in &snap.buckets {
@@ -436,6 +428,31 @@ impl<'a, C: AgyClient, K: Clock, D: Delay, N: Notifier> Scheduler<'a, C, K, D, N
         })
     }
 
+    fn record_sync_failure(&mut self, now: i64, err: &AgyError) -> i64 {
+        self.state.sync_consecutive_failures =
+            self.state.sync_consecutive_failures.saturating_add(1);
+        self.state.sync_last_error = Some(err.message().to_string());
+        let failures = self.state.sync_consecutive_failures;
+        let backoff = if failures <= self.config.max_retries {
+            self.backoff_delay_secs(failures)
+        } else {
+            self.logger.error(&format!(
+                "usage sync circuit breaker tripped after {} failures; cooling down {}s",
+                failures, self.config.error_cooldown_secs
+            ));
+            self.notifier.notify(
+                "error",
+                None,
+                &format!("Usage sync failed {} times: {}", failures, err.message()),
+                None,
+            );
+            self.config.error_cooldown_secs
+        };
+        let retry_at = now + backoff;
+        self.state.sync_next_retry_utc = Some(retry_at);
+        retry_at
+    }
+
     fn handle_sync_failure(
         &mut self,
         now: i64,
@@ -450,40 +467,21 @@ impl<'a, C: AgyClient, K: Clock, D: Delay, N: Notifier> Scheduler<'a, C, K, D, N
             self.logger.error(&format!("usage sync failed: {}", err));
         }
 
-        if self.state.pools.is_empty() {
-            self.state.init_consecutive_failures =
-                self.state.init_consecutive_failures.saturating_add(1);
-            let failures = self.state.init_consecutive_failures;
-            let backoff = if failures <= self.config.max_retries {
-                self.backoff_delay_secs(failures)
-            } else {
-                self.logger.error(&format!(
-                    "initial sync circuit breaker tripped after {} failures; cooling down {}s",
-                    failures, self.config.error_cooldown_secs
-                ));
-                self.notifier.notify(
-                    "error",
-                    None,
-                    &format!("Initial sync failed {} times: {}", failures, err.message()),
-                    None,
-                );
-                self.config.error_cooldown_secs
-            };
-            let retry_at = now + backoff;
-            self.state.init_next_retry_utc = Some(retry_at);
-            let _ = self.persist_if_not_dry(dry_run);
-            self.logger.warn(&format!(
-                "retrying initial usage check at {} (in {})",
-                format_rfc3339_utc(retry_at),
-                format_duration_human(backoff)
-            ));
+        let retry_at = self.record_sync_failure(now, err);
+        let _ = self.persist_if_not_dry(dry_run);
+        self.logger.warn(&format!(
+            "retrying usage sync at {} (in {})",
+            format_rfc3339_utc(retry_at),
+            format_duration_human((retry_at - now).max(0))
+        ));
+
+        if self.state.pools.is_empty()
+            || err.is_auth_error()
+            || self.has_stale_expired_pool(now)
+        {
             return (StepOutcome::SleepUntil(retry_at), stats);
         }
 
-        if let Some(first_pool) = self.first_tracked_pool_name() {
-            self.record_pool_failure(&first_pool, now, err.message().to_string());
-        }
-        let _ = self.persist_if_not_dry(dry_run);
         let wake = self.compute_next_wakeup_utc(now);
         (StepOutcome::SleepUntil(wake), stats)
     }
@@ -532,48 +530,9 @@ impl<'a, C: AgyClient, K: Clock, D: Delay, N: Notifier> Scheduler<'a, C, K, D, N
         self.config.retry_backoff_secs[idx] as i64
     }
 
-    fn first_tracked_pool_name(&self) -> Option<String> {
-        self.state
-            .pools
-            .keys()
-            .find(|k| self.config.should_track_pool(k))
-            .cloned()
-    }
-
     pub fn compute_next_wakeup_utc(&self, now: i64) -> i64 {
-        let mut earliest: Option<i64> = None;
-        let mut consider = |ts: i64| {
-            earliest = Some(match earliest {
-                Some(cur) => cur.min(ts),
-                None => ts,
-            });
-        };
-
-        for (name, p) in &self.state.pools {
-            if !self.config.should_track_pool(name) {
-                continue;
-            }
-            if let Some(retry_at) = p.next_retry_utc {
-                consider(retry_at.max(now + 1));
-                continue;
-            }
-            if let Some(end_ts) = p.end_time_utc {
-                let target = end_ts + self.config.safety_buffer_secs;
-                consider(target.max(now + 1));
-            }
-        }
-
-        if self.state.pools.is_empty() {
-            if let Some(retry_at) = self.state.init_next_retry_utc {
-                consider(retry_at.max(now + 1));
-            }
-        }
-
-        if self.state.needs_usage_sync {
-            consider(self.next_allowed_usage_fetch_utc(now).max(now + 1));
-        }
-
-        earliest.unwrap_or_else(|| now + self.config.error_cooldown_secs)
+        compute_next_wakeup_utc(self.config, &self.state, now)
+            .unwrap_or_else(|| now + self.config.error_cooldown_secs)
     }
 
     fn persist_if_not_dry(&self, dry_run: bool) -> Result<(), String> {
@@ -582,6 +541,51 @@ impl<'a, C: AgyClient, K: Clock, D: Delay, N: Notifier> Scheduler<'a, C, K, D, N
         }
         self.state.save_atomic(&self.state_path)
     }
+}
+
+/// Computes the next scheduled UTC wakeup timestamp from stored timers, ping cooldowns, and sync state.
+pub fn compute_next_wakeup_utc(config: &Config, state: &AppState, now: i64) -> Option<i64> {
+    let mut earliest: Option<i64> = None;
+    let mut consider = |ts: i64| {
+        earliest = Some(match earliest {
+            Some(cur) => cur.min(ts),
+            None => ts,
+        });
+    };
+
+    for (name, p) in &state.pools {
+        if !config.should_track_pool(name) {
+            continue;
+        }
+        if let Some(retry_at) = p.next_retry_utc {
+            consider(retry_at.max(now + 1));
+            continue;
+        }
+        if let Some(end_ts) = p.end_time_utc {
+            let mut target = end_ts + config.safety_buffer_secs;
+            if target <= now {
+                if let Some(last_ping) = p.last_ping_utc {
+                    target = target.max(last_ping + config.min_ping_interval_secs);
+                }
+            }
+            consider(target.max(now + 1));
+        } else if let Some(last_ping) = p.last_ping_utc {
+            consider((last_ping + config.min_ping_interval_secs).max(now + 1));
+        }
+    }
+
+    if state.needs_usage_sync || state.sync_next_retry_utc.is_some() {
+        let mut sync_wake = match state.last_usage_fetch_utc {
+            None => now,
+            Some(last) => (last + config.min_usage_fetch_interval_secs).max(now),
+        };
+        if let Some(retry_at) = state.sync_next_retry_utc {
+            sync_wake = sync_wake.max(retry_at);
+        }
+        consider(sync_wake.max(now + 1));
+    }
+
+    earliest
 }
 
 #[cfg(test)]
@@ -993,7 +997,131 @@ mod tests {
         clock.set(1_800_000_450);
         let (o4, _) = sched.run_step(false, false);
         assert_eq!(o4, StepOutcome::SleepUntil(1_800_000_450 + 3600));
-        assert_eq!(sched.state.init_consecutive_failures, 4);
+        assert_eq!(sched.state.sync_consecutive_failures, 4);
+
+        let _ = std::fs::remove_dir_all(state_path.parent().unwrap());
+    }
+
+    #[test]
+    fn deferred_multi_pool_sync_failures_honor_backoff_and_circuit_breaker() {
+        let cfg = Config::default();
+        let t0 = 1_800_000_000;
+        let clock = FakeClock::new(t0);
+        let delay = InstantDelay(&clock);
+        let logger = Logger::new(None, LogLevel::Error);
+        let notifier = NullNotifier;
+        let client = MockAgyClient::new();
+        for _ in 0..4 {
+            client
+                .usage_queue
+                .borrow_mut()
+                .push_back(Err(AgyError::CommandFailed("usage endpoint down".into())));
+        }
+
+        let mut st = AppState::default();
+        st.last_usage_fetch_utc = Some(t0 - 86_400);
+        st.needs_usage_sync = true;
+        let mut claude = PoolState::new("claude-weekly".into());
+        claude.end_time_utc = Some(t0 + 500_000);
+        claude.end_time_source = EndTimeSource::Server;
+        let mut gemini = PoolState::new("gemini-weekly".into());
+        gemini.end_time_utc = Some(t0 + 500_000);
+        gemini.end_time_source = EndTimeSource::Server;
+        st.pools.insert("claude".into(), claude);
+        st.pools.insert("gemini".into(), gemini);
+
+        let state_path = temp_state_path("multi_pool_sync_backoff");
+        let mut sched = Scheduler {
+            config: &cfg,
+            state_path: state_path.clone(),
+            state: st,
+            client: &client,
+            clock: &clock,
+            delay: &delay,
+            logger: &logger,
+            notifier: &notifier,
+        };
+
+        let (o1, _) = sched.run_step(false, false);
+        assert_eq!(o1, StepOutcome::SleepUntil(t0 + 30));
+        clock.set(t0 + 30);
+        let (o2, _) = sched.run_step(false, false);
+        assert_eq!(o2, StepOutcome::SleepUntil(t0 + 30 + 120));
+        clock.set(t0 + 150);
+        let (o3, _) = sched.run_step(false, false);
+        assert_eq!(o3, StepOutcome::SleepUntil(t0 + 150 + 300));
+        clock.set(t0 + 450);
+        let (o4, _) = sched.run_step(false, false);
+        assert_eq!(o4, StepOutcome::SleepUntil(t0 + 450 + 3600));
+
+        assert_eq!(sched.state.sync_consecutive_failures, 4);
+        assert_eq!(sched.state.pools.get("claude").unwrap().consecutive_failures, 0);
+        assert_eq!(sched.state.pools.get("gemini").unwrap().consecutive_failures, 0);
+
+        let _ = std::fs::remove_dir_all(state_path.parent().unwrap());
+    }
+
+    #[test]
+    fn invalid_model_error_invalidates_cached_model_and_rediscovers() {
+        let cfg = Config::default();
+        let t0 = 1_800_000_000;
+        let clock = FakeClock::new(t0);
+        let delay = InstantDelay(&clock);
+        let logger = Logger::new(None, LogLevel::Error);
+        let notifier = NullNotifier;
+        let client = MockAgyClient::new();
+        client
+            .ping_queue
+            .borrow_mut()
+            .push_back(Err(AgyError::InvalidModel("invalid model: gemini-retired-low".into())));
+        client.ping_queue.borrow_mut().push_back(Ok(PingResult {
+            conversation_id: Some("conv-new".into()),
+            response: "ok".into(),
+            total_tokens: Some(40),
+        }));
+
+        let mut st = AppState::default();
+        st.last_usage_fetch_utc = Some(t0);
+        st.discovered_models.insert(
+            "gemini".into(),
+            ModelSpec {
+                model: "gemini-retired-low".into(),
+                effort: None,
+                source: "discovered".into(),
+            },
+        );
+        st.pools
+            .insert("gemini".into(), PoolState::new("gemini-weekly".into()));
+
+        let state_path = temp_state_path("invalid_model_rediscover");
+        let mut sched = Scheduler {
+            config: &cfg,
+            state_path: state_path.clone(),
+            state: st,
+            client: &client,
+            clock: &clock,
+            delay: &delay,
+            logger: &logger,
+            notifier: &notifier,
+        };
+
+        let (o1, st1) = sched.run_step(false, false);
+        assert_eq!(st1.pings_sent, 0);
+        assert_eq!(st1.errors, 1);
+        assert!(!sched.state.discovered_models.contains_key("gemini"));
+        assert_eq!(o1, StepOutcome::SleepUntil(t0 + 30));
+
+        clock.set(t0 + 30);
+        let (_, st2) = sched.run_step(false, false);
+        assert_eq!(st2.pings_sent, 1);
+        assert_eq!(
+            client.ping_calls.borrow()[1].0,
+            "gemini-4-hydrogen-low"
+        );
+        assert_eq!(
+            sched.state.discovered_models.get("gemini").unwrap().model,
+            "gemini-4-hydrogen-low"
+        );
 
         let _ = std::fs::remove_dir_all(state_path.parent().unwrap());
     }

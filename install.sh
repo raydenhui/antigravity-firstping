@@ -47,6 +47,9 @@ fi
 mkdir -p "${INSTALL_DIR}"
 
 install_from_source() {
+  if [[ -d "${HOME}/.cargo/bin" ]] && [[ ":${PATH}:" != *":${HOME}/.cargo/bin:"* ]]; then
+    export PATH="${HOME}/.cargo/bin:${PATH}"
+  fi
   command -v cargo >/dev/null 2>&1 || { echo "Error: cargo not found to build from source." >&2; exit 1; }
   local src_dir="" cleanup_dir=""
   if [[ -f "./Cargo.toml" ]] && grep -q 'name = "antigravity-firstping"' ./Cargo.toml; then

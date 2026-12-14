@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::Path;
 
@@ -76,8 +76,9 @@ pub struct AppState {
     pub schema_version: u32,
     pub last_usage_fetch_utc: Option<i64>,
     pub needs_usage_sync: bool,
-    pub init_consecutive_failures: u32,
-    pub init_next_retry_utc: Option<i64>,
+    pub sync_consecutive_failures: u32,
+    pub sync_next_retry_utc: Option<i64>,
+    pub sync_last_error: Option<String>,
     pub discovered_models: BTreeMap<String, ModelSpec>,
     pub pools: BTreeMap<String, PoolState>,
 }
@@ -88,8 +89,9 @@ impl Default for AppState {
             schema_version: SCHEMA_VERSION,
             last_usage_fetch_utc: None,
             needs_usage_sync: false,
-            init_consecutive_failures: 0,
-            init_next_retry_utc: None,
+            sync_consecutive_failures: 0,
+            sync_next_retry_utc: None,
+            sync_last_error: None,
             discovered_models: BTreeMap::new(),
             pools: BTreeMap::new(),
         }
@@ -124,13 +126,19 @@ impl AppState {
             .get("needs_usage_sync")
             .and_then(JsonValue::as_bool)
             .unwrap_or(false);
-        st.init_consecutive_failures = obj
-            .get("init_consecutive_failures")
+        st.sync_consecutive_failures = obj
+            .get("sync_consecutive_failures")
+            .or_else(|| obj.get("init_consecutive_failures"))
             .and_then(JsonValue::as_u32)
             .unwrap_or(0);
-        st.init_next_retry_utc = obj
-            .get("init_next_retry_utc")
+        st.sync_next_retry_utc = obj
+            .get("sync_next_retry_utc")
+            .or_else(|| obj.get("init_next_retry_utc"))
             .and_then(JsonValue::as_i64);
+        st.sync_last_error = obj
+            .get("sync_last_error")
+            .and_then(JsonValue::as_str)
+            .map(|s| s.to_string());
 
         if let Some(dm) = obj.get("discovered_models").and_then(JsonValue::as_object) {
             for (k, v) in dm {
@@ -230,12 +238,16 @@ impl AppState {
             JsonValue::Bool(self.needs_usage_sync),
         );
         root.insert(
-            "init_consecutive_failures".to_string(),
-            JsonValue::Number(self.init_consecutive_failures as f64),
+            "sync_consecutive_failures".to_string(),
+            JsonValue::Number(self.sync_consecutive_failures as f64),
         );
         root.insert(
-            "init_next_retry_utc".to_string(),
-            opt_i64_json(self.init_next_retry_utc),
+            "sync_next_retry_utc".to_string(),
+            opt_i64_json(self.sync_next_retry_utc),
+        );
+        root.insert(
+            "sync_last_error".to_string(),
+            opt_str_json(&self.sync_last_error),
         );
 
         let mut dm_map = BTreeMap::new();
@@ -304,14 +316,13 @@ impl AppState {
 
         let payload = to_json_pretty(&self.to_json_value());
         {
-            let mut f = File::create(&tmp_path).map_err(|e| {
+            let mut f = platform::create_file_0600(&tmp_path).map_err(|e| {
                 format!(
                     "failed to create temp state file '{}': {}",
                     tmp_path.display(),
                     e
                 )
             })?;
-            let _ = platform::set_mode_0600(&tmp_path);
             if let Err(e) = f.write_all(payload.as_bytes()) {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(format!(
@@ -391,9 +402,29 @@ mod tests {
         st.pools.insert("gemini".to_string(), pool);
 
         st.save_atomic(&path).expect("save atomic");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let reloaded = AppState::load(&path).expect("reload");
         assert_eq!(st, reloaded);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_legacy_init_retry_fields_into_sync_fields() {
+        let legacy = r#"{
+            "schema_version": 1,
+            "init_consecutive_failures": 2,
+            "init_next_retry_utc": 1797000120,
+            "pools": {}
+        }"#;
+        let parsed = AppState::from_json_str(legacy).expect("parse legacy state");
+        assert_eq!(parsed.sync_consecutive_failures, 2);
+        assert_eq!(parsed.sync_next_retry_utc, Some(1_797_000_120));
+        assert_eq!(parsed.sync_last_error, None);
     }
 }

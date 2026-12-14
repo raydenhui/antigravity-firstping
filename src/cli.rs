@@ -114,15 +114,25 @@ fn execute(raw_args: &[String]) -> Result<i32, String> {
     }
 }
 
-fn load_cfg_and_logger(opts: &GlobalOpts) -> Result<(Config, Logger), String> {
+fn load_cfg_and_logger(
+    opts: &GlobalOpts,
+    default_to_state_log: bool,
+) -> Result<(Config, Logger, Option<PathBuf>), String> {
     let (cfg, _) = Config::load_or_default(&opts.config_path)?;
     let level = if opts.verbose {
         LogLevel::Debug
     } else {
         LogLevel::Info
     };
-    let logger = Logger::new(cfg.resolved_log_file(), level);
-    Ok((cfg, logger))
+    let log_path = cfg.resolved_log_file().or_else(|| {
+        if default_to_state_log {
+            Some(opts.state_dir.join("firstping.log"))
+        } else {
+            None
+        }
+    });
+    let logger = Logger::new(log_path.clone(), level);
+    Ok((cfg, logger, log_path))
 }
 
 fn state_paths(opts: &GlobalOpts) -> (PathBuf, PathBuf) {
@@ -181,13 +191,14 @@ fn cmd_run(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
         }
     }
 
-    let (cfg, logger) = load_cfg_and_logger(opts)?;
+    let (cfg, logger, _log_path) = load_cfg_and_logger(opts, true)?;
     let (state_path, lock_path) = state_paths(opts);
     let _lock = ProcessLock::acquire(&lock_path)?;
     let sleeper = Sleeper::new()?;
     let state = AppState::load(&state_path)?;
 
-    let client = RealAgyClient::new(cfg.agy_bin.clone(), cfg.command_timeout_secs);
+    let client = RealAgyClient::new(cfg.agy_bin.clone(), cfg.command_timeout_secs)
+        .with_ping_workdir(opts.state_dir.join("ping-workdir"));
     let clock = SystemClock;
     let delay = SleeperDelay(&sleeper);
     let notifier = WebhookNotifier::new(&cfg, &logger);
@@ -249,7 +260,7 @@ fn cmd_once(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
         }
     }
 
-    let (cfg, logger) = load_cfg_and_logger(opts)?;
+    let (cfg, logger, _log_path) = load_cfg_and_logger(opts, !dry_run)?;
     let (state_path, lock_path) = state_paths(opts);
     let _lock = if dry_run {
         None
@@ -259,7 +270,8 @@ fn cmd_once(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
     let sleeper = Sleeper::new()?;
     let state = AppState::load(&state_path)?;
 
-    let client = RealAgyClient::new(cfg.agy_bin.clone(), cfg.command_timeout_secs);
+    let client = RealAgyClient::new(cfg.agy_bin.clone(), cfg.command_timeout_secs)
+        .with_ping_workdir(opts.state_dir.join("ping-workdir"));
     let clock = SystemClock;
     let delay = SleeperDelay(&sleeper);
     let notifier = WebhookNotifier::new(&cfg, &logger);
@@ -371,8 +383,79 @@ fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
     }
 
     let service_summary = platform::query_systemd_summary();
+    let default_log_path = cfg
+        .resolved_log_file()
+        .unwrap_or_else(|| opts.state_dir.join("firstping.log"));
+    let next_wakeup_epoch = crate::scheduler::compute_next_wakeup_utc(&cfg, &st, now);
 
     if as_json {
+        let mut pools_summary = BTreeMap::new();
+        for (name, p) in &st.pools {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "bucket_id".to_string(),
+                JsonValue::String(p.bucket_id.clone()),
+            );
+            m.insert(
+                "end_time_epoch".to_string(),
+                match p.end_time_utc {
+                    Some(ts) => JsonValue::Number(ts as f64),
+                    None => JsonValue::Null,
+                },
+            );
+            m.insert(
+                "end_time_utc".to_string(),
+                match p.end_time_utc {
+                    Some(ts) => JsonValue::String(format_rfc3339_utc(ts)),
+                    None => JsonValue::Null,
+                },
+            );
+            m.insert(
+                "end_time_source".to_string(),
+                JsonValue::String(p.end_time_source.as_str().to_string()),
+            );
+            m.insert(
+                "remaining_fraction".to_string(),
+                match p.remaining_fraction {
+                    Some(f) => JsonValue::Number(f),
+                    None => JsonValue::Null,
+                },
+            );
+            m.insert(
+                "last_ping_epoch".to_string(),
+                match p.last_ping_utc {
+                    Some(ts) => JsonValue::Number(ts as f64),
+                    None => JsonValue::Null,
+                },
+            );
+            m.insert(
+                "last_ping_utc".to_string(),
+                match p.last_ping_utc {
+                    Some(ts) => JsonValue::String(format_rfc3339_utc(ts)),
+                    None => JsonValue::Null,
+                },
+            );
+            m.insert(
+                "last_ping_model".to_string(),
+                match &p.last_ping_model {
+                    Some(model) => JsonValue::String(model.clone()),
+                    None => JsonValue::Null,
+                },
+            );
+            m.insert(
+                "consecutive_failures".to_string(),
+                JsonValue::Number(p.consecutive_failures as f64),
+            );
+            m.insert(
+                "last_error".to_string(),
+                match &p.last_error {
+                    Some(err) => JsonValue::String(err.clone()),
+                    None => JsonValue::Null,
+                },
+            );
+            pools_summary.insert(name.clone(), JsonValue::Object(m));
+        }
+
         let mut root = BTreeMap::new();
         root.insert(
             "config_path".to_string(),
@@ -383,12 +466,38 @@ fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
             JsonValue::String(state_path.display().to_string()),
         );
         root.insert(
+            "log_path".to_string(),
+            JsonValue::String(default_log_path.display().to_string()),
+        );
+        root.insert(
             "service".to_string(),
             match service_summary {
                 Some(ref s) => JsonValue::String(s.clone()),
                 None => JsonValue::Null,
             },
         );
+        root.insert(
+            "last_usage_fetch_utc".to_string(),
+            match st.last_usage_fetch_utc {
+                Some(ts) => JsonValue::String(format_rfc3339_utc(ts)),
+                None => JsonValue::Null,
+            },
+        );
+        root.insert(
+            "next_wakeup_epoch".to_string(),
+            match next_wakeup_epoch {
+                Some(ts) => JsonValue::Number(ts as f64),
+                None => JsonValue::Null,
+            },
+        );
+        root.insert(
+            "next_wakeup_utc".to_string(),
+            match next_wakeup_epoch {
+                Some(ts) => JsonValue::String(format_rfc3339_utc(ts)),
+                None => JsonValue::Null,
+            },
+        );
+        root.insert("pools".to_string(), JsonValue::Object(pools_summary));
         root.insert("state".to_string(), st.to_json_value());
         println!("{}", to_json_pretty(&JsonValue::Object(root)).trim_end());
         return Ok(0);
@@ -397,6 +506,7 @@ fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
     println!("antigravity-firstping v{}", VERSION);
     println!("Config : {}", opts.config_path.display());
     println!("State  : {}", state_path.display());
+    println!("Log    : {}", default_log_path.display());
     if let Some(svc) = service_summary {
         println!("Service: {}", svc);
     }
@@ -411,6 +521,20 @@ fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
             None => "never".to_string(),
         }
     );
+    if let Some(ts) = next_wakeup_epoch {
+        println!(
+            "Next wakeup     : {} (in {})",
+            format_rfc3339_utc(ts),
+            format_duration_human((ts - now).max(0))
+        );
+    }
+    if st.sync_consecutive_failures > 0 {
+        println!(
+            "Sync failures   : {} ({})",
+            st.sync_consecutive_failures,
+            st.sync_last_error.as_deref().unwrap_or("")
+        );
+    }
     if st.needs_usage_sync {
         let next_sync = st
             .last_usage_fetch_utc
@@ -1003,10 +1127,12 @@ fn cmd_service(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
                 Config::default().save_pretty(&opts.config_path)?;
                 println!("Created default config at {}", opts.config_path.display());
             }
+            let (cfg, _) = Config::load_or_default(&opts.config_path)?;
             let msg = platform::install_systemd_service(
                 &exe_path,
                 &opts.config_path,
                 &opts.state_dir,
+                &cfg.agy_bin,
             )?;
             println!("{}", msg);
             Ok(0)

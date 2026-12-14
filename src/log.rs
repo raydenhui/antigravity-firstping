@@ -1,4 +1,4 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -83,7 +83,7 @@ impl Logger {
             }
         }
         let is_new = !path.exists();
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(mut file) = platform::open_append_0600(path) {
             if is_new {
                 let _ = platform::set_mode_0600(path);
             }
