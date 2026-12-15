@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::json::JsonValue;
 
+pub mod launchd_plist;
 pub mod systemd_unit;
 
 #[cfg(unix)]
@@ -13,12 +14,16 @@ pub use unix::{ProcessLock, Sleeper};
 
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod fallback;
 
 #[cfg(target_os = "linux")]
 pub use linux::*;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub use macos::*;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub use fallback::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
