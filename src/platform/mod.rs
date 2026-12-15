@@ -4,6 +4,13 @@ use std::path::Path;
 
 use crate::json::JsonValue;
 
+pub mod systemd_unit;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub use unix::{ProcessLock, Sleeper};
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(not(target_os = "linux"))]
@@ -17,7 +24,10 @@ pub use fallback::*;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceInfo {
     pub supported: bool,
+    pub manager: String,
+    pub manager_available: bool,
     pub systemd_available: bool,
+    pub launchd_available: bool,
     pub unit_path: Option<String>,
     pub installed: bool,
     pub active: String,
@@ -26,12 +36,32 @@ pub struct ServiceInfo {
 }
 
 impl ServiceInfo {
+    pub fn manager_display_name(&self) -> &'static str {
+        match self.manager.as_str() {
+            "systemd" => "systemd --user",
+            "launchd" => "launchd (LaunchAgent)",
+            _ => "service manager",
+        }
+    }
+
     pub fn to_json_value(&self) -> JsonValue {
         let mut obj = BTreeMap::new();
         obj.insert("supported".to_string(), JsonValue::Bool(self.supported));
         obj.insert(
+            "manager".to_string(),
+            JsonValue::String(self.manager.clone()),
+        );
+        obj.insert(
+            "manager_available".to_string(),
+            JsonValue::Bool(self.manager_available),
+        );
+        obj.insert(
             "systemd_available".to_string(),
             JsonValue::Bool(self.systemd_available),
+        );
+        obj.insert(
+            "launchd_available".to_string(),
+            JsonValue::Bool(self.launchd_available),
         );
         obj.insert(
             "unit_path".to_string(),
@@ -55,6 +85,20 @@ impl ServiceInfo {
         );
         JsonValue::Object(obj)
     }
+}
+
+/// Checks whether `bin` resolves to an existing regular file under `path_env`.
+pub fn resolve_in_path(bin: &str, path_env: &str) -> bool {
+    if bin.is_empty() {
+        return false;
+    }
+    if bin.contains('/') {
+        return Path::new(bin).is_file();
+    }
+    path_env
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .any(|d| Path::new(d).join(bin).is_file())
 }
 
 pub fn set_mode_0600(path: &Path) -> Result<(), String> {
