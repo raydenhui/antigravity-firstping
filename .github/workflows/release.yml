@@ -1,6 +1,6 @@
 name: Release
 
-# Builds static Linux musl binaries on a version tag (or manual dispatch)
+# Builds static Linux musl and macOS binaries on a version tag (or manual dispatch)
 # and attaches tarballs + SHA256SUMS.txt to a GitHub Release.
 on:
   push:
@@ -12,8 +12,8 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    name: Build and publish static Linux binaries
+  build-linux:
+    name: Build Linux musl binaries
     runs-on: ubuntu-latest
 
     steps:
@@ -71,7 +71,102 @@ jobs:
             rm -rf "${stage}"
           done
 
+      - name: Upload Linux release tarballs
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*.tar.gz
+          retention-days: 1
+
+  build-macos:
+    name: Build macOS binaries
+    runs-on: macos-latest
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Rust toolchain with macOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="dev-$(git rev-parse --short HEAD)"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run test suite
+        shell: bash
+        run: cargo test --all-targets --locked
+
+      - name: Build macOS aarch64 and x86_64 binaries
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          HOST_ARCH="$(uname -m | sed 's/arm64/aarch64/')"
+          mkdir -p dist
+
+          for target_pair in "aarch64-apple-darwin:aarch64" "x86_64-apple-darwin:x86_64"; do
+            rust_target="${target_pair%%:*}"
+            arch_label="${target_pair##*:}"
+            cargo build --release --locked --target "${rust_target}"
+
+            if [[ "${arch_label}" == "${HOST_ARCH}" ]]; then
+              "target/${rust_target}/release/antigravity-firstping" --version
+            fi
+
+            stage="dist/stage-${arch_label}"
+            mkdir -p "${stage}"
+            cp "target/${rust_target}/release/antigravity-firstping" "${stage}/antigravity-firstping"
+            chmod 0755 "${stage}/antigravity-firstping"
+            tar -C "${stage}" -czf "dist/antigravity-firstping-${TAG}-macos-${arch_label}.tar.gz" antigravity-firstping
+            rm -rf "${stage}"
+          done
+
+      - name: Upload macOS release tarballs
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*.tar.gz
+          retention-days: 1
+
+  publish:
+    name: Generate checksums and publish release
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-linux
+          path: dist
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-macos
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
           (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
           ls -lh dist/
 
       - name: Publish GitHub Release
@@ -79,7 +174,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
+          TAG="${GITHUB_REF_NAME}"
           gh release create "${TAG}" \
             dist/*.tar.gz \
             dist/SHA256SUMS.txt \

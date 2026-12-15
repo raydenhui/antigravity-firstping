@@ -382,7 +382,7 @@ fn cmd_status(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
         }
     }
 
-    let service_summary = platform::query_systemd_summary();
+    let service_summary = platform::query_service_summary();
     let default_log_path = cfg
         .resolved_log_file()
         .unwrap_or_else(|| opts.state_dir.join("firstping.log"));
@@ -751,7 +751,7 @@ fn cmd_doctor(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
                         usage_buckets = snap.buckets.into_values().collect();
                         ready = true;
                         exit_code = 0;
-                        next_action = if service_info.systemd_available && !service_info.installed {
+                        next_action = if service_info.manager_available && !service_info.installed {
                             "install_service".to_string()
                         } else {
                             "ready".to_string()
@@ -1036,15 +1036,16 @@ fn cmd_doctor(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
     }
 
     if service_info.supported {
+        let mgr = service_info.manager_display_name();
         if service_info.installed {
             println!(
-                "[INFO] systemd --user: installed (active={}, enabled={})",
-                service_info.active, service_info.enabled
+                "[INFO] {}: installed (active={}, enabled={})",
+                mgr, service_info.active, service_info.enabled
             );
-        } else if service_info.systemd_available {
-            println!("[INFO] systemd --user: not installed");
+        } else if service_info.manager_available {
+            println!("[INFO] {}: not installed", mgr);
         } else {
-            println!("[INFO] systemd --user: unavailable in this environment");
+            println!("[INFO] {}: unavailable in this environment", mgr);
         }
     }
     if let Some(ref linger) = service_info.linger {
@@ -1113,7 +1114,7 @@ fn cmd_service(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
             let path_env = env::var("PATH").ok();
             println!(
                 "{}",
-                platform::render_systemd_unit(
+                platform::render_service_definition(
                     &exe_path,
                     &opts.config_path,
                     &opts.state_dir,
@@ -1128,7 +1129,7 @@ fn cmd_service(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
                 println!("Created default config at {}", opts.config_path.display());
             }
             let (cfg, _) = Config::load_or_default(&opts.config_path)?;
-            let msg = platform::install_systemd_service(
+            let msg = platform::install_service(
                 &exe_path,
                 &opts.config_path,
                 &opts.state_dir,
@@ -1138,7 +1139,7 @@ fn cmd_service(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "uninstall" => {
-            let msg = platform::uninstall_systemd_service()?;
+            let msg = platform::uninstall_service()?;
             println!("{}", msg);
             Ok(0)
         }
@@ -1158,7 +1159,7 @@ fn cmd_service(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
                 let info = platform::query_service_info();
                 println!("{}", to_json_pretty(&info.to_json_value()).trim_end());
             } else {
-                let msg = platform::systemd_service_status()?;
+                let msg = platform::service_status()?;
                 println!("{}", msg);
             }
             Ok(0)
@@ -1187,11 +1188,11 @@ COMMANDS:
     once [--dry-run] [--force-sync] [--json]
                                             Execute one check/trigger cycle and exit
     status [--refresh] [--json]             Show stored timers (0 server calls unless --refresh)
-    doctor [--dump-usage] [--json]          Check `agy`, auth, models, parser, and systemd
+    doctor [--dump-usage] [--json]          Check `agy`, auth, models, parser, and service status
                                             (exit: 0=ready, 2=login required, 3=agy missing, 4=BYOK)
     config <init [--force] | show>          Initialize or inspect config.json
     service <install|uninstall|status [--json]|print>
-                                            Manage user-space systemd --user auto-start (Linux)
+                                            Manage user-space auto-start (Linux systemd / macOS launchd)
 
 GLOBAL OPTIONS:
     --config <PATH>                         Override config file path

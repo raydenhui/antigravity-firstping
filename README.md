@@ -1,15 +1,15 @@
 # antigravity-firstping
 
-Lightweight Linux user-space daemon that triggers your first minimal Google Antigravity prompt right after each weekly quota window expires—maximizing monthly reset cycles without polling or root privileges.
+Lightweight Linux and macOS user-space daemon that triggers your first minimal Google Antigravity prompt right after each weekly quota window expires—maximizing monthly reset cycles without polling or root privileges.
 
-- **Minimal footprint:** Pure `std` Rust (zero external crates), ~560 KB binary, ~1.4 MB idle RSS, `0.0%` CPU while sleeping.
+- **Minimal footprint:** Pure `std` Rust (zero external crates), ~600 KB binary, ~1 MB idle RSS, `0.0%` CPU while sleeping.
 - **Minimal server traffic:** Stores `end_time_utc` locally; makes **0** server fetches on restart while a timer is active and at most **1** usage check per day (except bounded retries).
 - **ToS & billing safe:** Uses only the official `agy` CLI (`--settings '{"useG1Credits":false}'`, `--disable-slash-commands`, `GEMINI_API_KEY` stripped).
 - **Ready for humans and AI agents:** Clean CLI prompts for humans; structured `--json` outputs and deterministic `doctor` exit codes for agents.
 
 ---
 
-## Quick Start (Linux)
+## Quick Start (Linux & macOS)
 
 ### Option A — Deploy Yourself
 
@@ -33,7 +33,7 @@ antigravity-firstping login
 antigravity-firstping login --no-browser
 ```
 
-**3. Verify and enable auto-start** (`systemd --user`):
+**3. Verify and enable auto-start** (Linux `systemd --user` / macOS `launchd` LaunchAgent):
 
 ```bash
 antigravity-firstping doctor
@@ -41,15 +41,15 @@ antigravity-firstping service install
 antigravity-firstping status
 ```
 
-On headless servers where no interactive login session stays open, enable lingering once so your user service starts automatically on boot:
-
-```bash
-loginctl enable-linger "$USER"
-```
+- **Linux headless servers:** Enable lingering once so your `systemd --user` service runs across reboots without an active SSH login:
+  ```bash
+  loginctl enable-linger "$USER"
+  ```
+- **Mac mini home servers (macOS):** `service install` creates `~/Library/LaunchAgents/io.github.raydenhui.antigravity-firstping.plist` and starts it immediately. See [Mac mini Home Server Setup](#mac-mini-home-server-setup) below to ensure it starts automatically on reboot and stays awake.
 
 ### Option B — Deploy with an AI Agent
 
-Paste this into your coding agent on the target Linux machine (only the Google sign-in step needs you):
+Paste this into your coding agent on the target Linux or macOS machine (only the Google sign-in step needs you):
 
 > Deploy `https://github.com/raydenhui/antigravity-firstping` on this machine following `AGENTS.md`. Install the binary, run `doctor --json`, pause and give me the exact `login` command only if sign-in is required, then enable the user service and confirm `status --json`.
 
@@ -68,9 +68,34 @@ Google Antigravity's consumer weekly quota window runs for 7 days starting on yo
 
 ---
 
+## Mac mini Home Server Setup
+
+If you run `antigravity-firstping` on an always-on Mac mini:
+
+1. **Install and sign in:**
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/raydenhui/antigravity-firstping/main/install.sh | bash
+   export PATH="$HOME/.local/bin:$PATH"
+   antigravity-firstping login   # or `login --no-browser` over SSH
+   antigravity-firstping doctor
+   antigravity-firstping service install
+   ```
+2. **Start automatically after reboot / power loss:**
+   - Enable **Automatic Login** for your user in **System Settings → Users & Groups** (LaunchAgents in `~/Library/LaunchAgents` load in your `gui/<uid>` session after login).
+   - Keep the Mac mini awake and enable auto-boot after power loss:
+     ```bash
+     sudo pmset -a sleep 0 autorestart 1
+     ```
+3. **Logs & Keychain:**
+   - Rotating daemon logs: `~/.local/state/antigravity-firstping/firstping.log`
+   - `launchd` stdout/stderr: `~/.local/state/antigravity-firstping/launchd.log`
+   - Running as a user LaunchAgent gives `agy` normal access to your login Keychain when signed in.
+
+---
+
 ## Prerequisites
 
-- **Linux** (`x86_64` or `aarch64`; macOS `launchd` and Windows Task Scheduler planned)
+- **Linux** (`x86_64`, `aarch64`) or **macOS** (Apple Silicon `aarch64` & Intel `x86_64`, macOS 11+; Windows Task Scheduler planned)
 - **Official Antigravity CLI (`agy`)** v1.5.22+ installed and on `PATH`
 - **Personal Google Account** (Free, Google AI Plus, Paid Google AI Pro, or Google AI Ultra; Workspace shared-quota tiers do not use consumer rolling clocks)
 - **Rust toolchain** (`cargo` / `rustc` 1.70+) if building from source
@@ -85,9 +110,9 @@ Google Antigravity's consumer weekly quota window runs for 7 days starting on yo
 | `antigravity-firstping run` | Run the zero-CPU sleep daemon in foreground |
 | `antigravity-firstping once [--dry-run] [--force-sync] [--json]` | Run a single check/trigger pass and exit |
 | `antigravity-firstping status [--refresh] [--json]` | Show stored timers (**0** server calls unless `--refresh`) |
-| `antigravity-firstping doctor [--dump-usage] [--json]` | Check `agy`, auth, models, parser, and systemd |
+| `antigravity-firstping doctor [--dump-usage] [--json]` | Check `agy`, auth, models, parser, and service manager |
 | `antigravity-firstping config init [--force] \| show` | Create or inspect `~/.config/antigravity-firstping/config.json` |
-| `antigravity-firstping service install \| uninstall \| status [--json] \| print` | Manage Linux `systemd --user` auto-start |
+| `antigravity-firstping service install \| uninstall \| status [--json] \| print` | Manage Linux `systemd --user` or macOS `launchd` auto-start |
 
 `doctor` exit codes: `0` = ready, `1` = unexpected error, `2` = human login required, `3` = `agy` missing, `4` = BYOK `modelProvider` conflict.
 
@@ -129,7 +154,7 @@ See [`config.example.json`](config.example.json):
 ## Troubleshooting
 
 - **Headless Linux keyring:** On `agy` v1.5.22+, when Secret Service (`org.freedesktop.secrets`) is unavailable on a headless server, `agy` automatically falls back to file-based OAuth credential storage (no `gnome-keyring` daemon required).
-- **Daemon logs:** Background runs log to `~/.local/state/antigravity-firstping/firstping.log` (2 MiB rotating) by default, in addition to `systemd` journal output (`journalctl --user -u antigravity-firstping.service`).
+- **Daemon logs:** Background runs log to `~/.local/state/antigravity-firstping/firstping.log` (2 MiB rotating) by default, in addition to `systemd` journal output on Linux (`journalctl --user -u antigravity-firstping.service`) or `~/.local/state/antigravity-firstping/launchd.log` on macOS.
 - **BYOK conflict (`exit 4`):** If `~/.gemini/antigravity-cli/settings.json` sets `"modelProvider": "gemini"`, `agy` bills an API key instead of your subscription. Remove `modelProvider` to track subscription quotas.
 - **Inspect raw usage:** Run `antigravity-firstping doctor --dump-usage` to inspect the raw `agy usage --json` payload and parsed weekly buckets.
 
@@ -137,8 +162,8 @@ See [`config.example.json`](config.example.json):
 
 ## Roadmap
 
-- **v0.1 (Current):** Linux user-space daemon + `systemd --user` auto-start
-- **Next:** macOS (`launchd` + `pmset` wake-from-sleep) and Windows (Task Scheduler)
+- **v0.1 (Current):** Linux (`systemd --user`) and macOS (`launchd` LaunchAgent) user-space daemons
+- **Next:** Windows (Task Scheduler) and macOS `pmset` wake-from-sleep integration
 
 ## License
 

@@ -4,7 +4,7 @@ Operational guide and contributor conventions for `antigravity-firstping`.
 
 ## Deploying for a User (Agent Runbook)
 
-When a user asks you to deploy `antigravity-firstping` on a Linux machine, run everything autonomously and pause **only** if human OAuth sign-in is required.
+When a user asks you to deploy `antigravity-firstping` on a Linux or macOS machine, run everything autonomously and pause **only** if human OAuth sign-in is required.
 
 1. **Install the binary (no `sudo` required):**
    - From a local clone: `./install.sh` (or `./install.sh --from-source` if no release binary exists yet).
@@ -27,8 +27,10 @@ When a user asks you to deploy `antigravity-firstping` on a Linux machine, run e
    ```bash
    antigravity-firstping once --dry-run --json
    ```
-   - Check `checks.service.systemd_available` in `doctor --json` (or `antigravity-firstping service status --json`):
-     - If `true`: run `antigravity-firstping service install`. On headless servers where `checks.service.linger` is not `"yes"`, advise the user to run `loginctl enable-linger "$USER"` so the service runs across reboots without an active SSH login.
+   - Check `checks.service.manager_available` (`systemd_available` on Linux, `launchd_available` on macOS) in `doctor --json` (or `antigravity-firstping service status --json`):
+     - If `true`: run `antigravity-firstping service install`.
+       - On headless Linux where `checks.service.linger` is not `"yes"`, advise the user to run `loginctl enable-linger "$USER"` so the service runs across reboots without an active SSH login.
+       - On Mac mini / headless macOS (`checks.service.manager == "launchd"`), advise enabling Automatic Login in System Settings → Users & Groups and running `sudo pmset -a sleep 0 autorestart 1` so the LaunchAgent starts on boot and stays awake.
      - If `false` (container or non-systemd WSL): run `antigravity-firstping run` under the environment's process supervisor or `@reboot` cron entry.
 
 4. **Verify live status and report back:**
@@ -52,7 +54,7 @@ Pure `std`-only Rust (`edition = "2021"`, **zero external crates** in `Cargo.tom
 - `src/parser.rs`: weekly quota bucket parser, model selector, and ping JSON envelope parser
 - `src/state.rs`: atomic `state.json` persistence (`tmp.<pid>` + `0600` + `fsync` + `rename`)
 - `src/config.rs`: XDG config loader and validator
-- `src/platform/{mod,linux,fallback}.rs`: `flock` lockfile, `pipe` + `poll(2)` sleeper, `systemd --user` helpers
+- `src/platform/{mod,unix,linux,macos,systemd_unit,launchd_plist,fallback}.rs`: `flock` lockfile, `pipe` + `poll(2)` sleeper, Linux `systemd --user` and macOS `launchd` helpers
 - `src/webhook.rs`: optional zero-idle-cost `curl -K -` JSON alert sender
 - `src/json.rs`, `src/time_util.rs`, `src/log.rs`: pure-`std` RFC 8259 JSON, UTC RFC 3339 math, 2 MiB rotating logger
 - `tests/integration_tests.rs`: end-to-end binary tests driven by mock `agy` scripts
@@ -104,7 +106,7 @@ Never force-push to `main`. Never commit directly to `main`.
 
 ### Releases
 
-Push a `vX.Y.Z` tag to trigger `.github/workflows/release.yml`, which compiles static Linux musl binaries (`x86_64` and `aarch64`), generates `SHA256SUMS.txt`, and publishes the GitHub Release.
+Push a `vX.Y.Z` tag to trigger `.github/workflows/release.yml`, which compiles static Linux musl binaries (`x86_64` and `aarch64`) and macOS binaries (`aarch64` and `x86_64`), generates `SHA256SUMS.txt`, and publishes the GitHub Release.
 
 Before tagging a release, review every change since the previous tag:
 
