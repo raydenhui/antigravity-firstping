@@ -1,11 +1,36 @@
 # antigravity-firstping
 
-Lightweight Linux and macOS user-space daemon that triggers your first minimal Google Antigravity prompt right after each weekly quota window expires—maximizing monthly reset cycles without polling or root privileges.
+**Maximize your Google Antigravity potential — greed every weekly quota reset automatically.**
 
-- **Minimal footprint:** Pure `std` Rust (zero external crates), ~600 KB binary, ~1 MB idle RSS, `0.0%` CPU while sleeping.
-- **Minimal server traffic:** Stores `end_time_utc` locally; makes **0** server fetches on restart while a timer is active and at most **1** usage check per day (except bounded retries).
-- **ToS & billing safe:** Uses only the official `agy` CLI (`--settings '{"useG1Credits":false}'`, `--disable-slash-commands`, `GEMINI_API_KEY` stripped).
-- **Ready for humans and AI agents:** Clean CLI prompts for humans; structured `--json` outputs and deterministic `doctor` exit codes for agents.
+[![CI](https://github.com/raydenhui/antigravity-firstping/actions/workflows/ci.yml/badge.svg)](https://github.com/raydenhui/antigravity-firstping/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Platform: Linux | macOS](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey.svg)
+![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20crates-brightgreen.svg)
+
+Google Antigravity's 7-day weekly quota window doesn't run on a fixed calendar — it only starts ticking when you send your **first prompt** after the previous window expires. Every idle hour or weekend gap between resets pushes your next reset out and silently burns free weekly quota cycles.
+
+`antigravity-firstping` is a set-and-forget user-space daemon for Linux and macOS (Mac mini, Raspberry Pi, Orange Pi, or VPS) that wakes up seconds after each weekly window expires, sends one minimal prompt (`"Reply with only: ok"`) on the cheapest model, and immediately starts your next 7-day clock — **even while you're asleep, away, or off for the weekend.**
+
+---
+
+## Why? Stop Leaving Free Weekly Resets on the Table
+
+With consumer Antigravity rolling windows, any idle gap $d$ after expiry stretches your effective cycle to $7 + d$ days:
+
+| Average idle gap after expiry | Effective cycle | Resets per month (30.44d) | Resets per year (365.25d) |
+| :--- | :--- | :--- | :--- |
+| **0 min (`antigravity-firstping`)** | **7.0 days** | **4.35 / month** | **52.2 / year** |
+| 12 hours idle | 7.5 days | 4.06 / month | 48.7 / year |
+| 1 day idle | 8.0 days | 3.81 / month | 45.7 / year |
+| 2 days idle (e.g. weekend) | 9.0 days | 3.38 / month | 40.6 / year |
+
+### Key Highlights
+
+- **Greed every reset across all pools:** Independently tracks both `gemini` and `claude` (Paid Pro/Ultra) weekly windows — even when their reset timestamps are staggered.
+- **Set-and-forget home server daemon:** Runs natively on Linux (`systemd --user`) and macOS (`launchd` LaunchAgent — ideal for always-on Mac mini, Raspberry Pi, Orange Pi, or VPS setups).
+- **Zero polling, ultra-lightweight:** Pure `std` Rust (**0 external crates**), ~650 KB binary, `< 2 MB` idle RSS, `0.0%` CPU in kernel `poll(2)` sleep, **0** server fetches on restart while a timer is active, and at most **1** usage check per 24h.
+- **100% official & billing-safe:** Uses only the official `agy` CLI with `--settings '{"useG1Credits":false}'`, `--disable-slash-commands`, and `GEMINI_API_KEY` stripped — never calls private endpoints or bills AI Credit overages.
+- **Human- and AI-agent-ready:** One-paste deployment prompt via [`AGENTS.md`](AGENTS.md), deterministic `doctor --json` exit codes, and clean `--json` status outputs.
 
 ---
 
@@ -16,12 +41,16 @@ Lightweight Linux and macOS user-space daemon that triggers your first minimal G
 **1. Install** (downloads a release binary or builds from source into `~/.local/bin`, no `sudo` required):
 
 ```bash
+# One-liner
+curl -fsSL https://raw.githubusercontent.com/raydenhui/antigravity-firstping/main/install.sh | bash
+
+# Or from a local clone
 git clone https://github.com/raydenhui/antigravity-firstping.git
 cd antigravity-firstping
 ./install.sh
 ```
 
-Ensure `~/.local/bin` is in your `PATH`.
+Ensure `~/.local/bin` is in your `PATH` (`export PATH="$HOME/.local/bin:$PATH"`).
 
 **2. Sign in to Antigravity** (uses the official `agy login` OAuth flow):
 
@@ -47,24 +76,11 @@ antigravity-firstping status
   ```
 - **Mac mini home servers (macOS):** `service install` creates `~/Library/LaunchAgents/io.github.raydenhui.antigravity-firstping.plist` and starts it immediately. See [Mac mini Home Server Setup](#mac-mini-home-server-setup) below to ensure it starts automatically on reboot and stays awake.
 
-### Option B — Deploy with an AI Agent
+### Option B — One-Paste AI Agent Deploy
 
 Paste this into your coding agent on the target Linux or macOS machine (only the Google sign-in step needs you):
 
 > Deploy `https://github.com/raydenhui/antigravity-firstping` on this machine following `AGENTS.md`. Install the binary, run `doctor --json`, pause and give me the exact `login` command only if sign-in is required, then enable the user service and confirm `status --json`.
-
----
-
-## How It Works
-
-Google Antigravity's consumer weekly quota window runs for 7 days starting on your **first prompt** after the previous window expires. Any idle gap $d$ pushes your next reset out ($7 + d$ days), reducing resets per month ($\frac{30.44}{7 + d}$).
-
-1. **Startup:** Loads persisted `state.json`.
-   - If active future `end_time_utc` timers exist, resumes sleeping immediately with **0** server fetches.
-   - Otherwise queries `agy usage --json` once, detects active weekly pools (`gemini`, plus `claude` on Paid Pro/Ultra), and immediately sends `"Reply with only: ok"` using the cheapest model and lowest thinking effort (e.g. `gemini-4-hydrogen-low`) for any pool with no active timer.
-2. **Sleep:** Blocks in kernel `poll(2)` until `end_time_utc + 15s` (`safety_buffer_secs`) with `0.0%` CPU and instant `SIGTERM`/`SIGINT` exit.
-3. **Reset trigger:** Fires the minimal prompt strictly after expiry, waits 5s, and calls `agy usage --json` once to save the new 7-day `end_time_utc`.
-4. **Daily cap & circuit breaker:** Enforces at most 1 usage fetch per 24h (`min_usage_fetch_interval_secs = 86400`), defers staggered multi-pool syncs cleanly, enforces a 6h per-pool ping cooldown, and stops retrying after 3 attempts (`[30s, 120s, 300s]` → `1h` cooldown).
 
 ---
 
@@ -93,12 +109,23 @@ If you run `antigravity-firstping` on an always-on Mac mini:
 
 ---
 
+## How It Works
+
+1. **Startup:** Loads persisted `state.json`.
+   - If active future `end_time_utc` timers exist, resumes sleeping immediately with **0** server fetches.
+   - Otherwise queries `agy usage --json` once, detects active weekly pools (`gemini`, plus `claude` on Paid Pro/Ultra), and immediately sends `"Reply with only: ok"` using the cheapest model and lowest thinking effort (e.g. `gemini-4-hydrogen-low`, `claude-sonnet-5-5-low`) for any pool with no active timer.
+2. **Sleep:** Blocks in kernel `poll(2)` until `end_time_utc + 15s` (`safety_buffer_secs`) with `0.0%` CPU and instant `SIGTERM`/`SIGINT` exit.
+3. **Reset trigger:** Fires the minimal prompt strictly after expiry, waits 5s, and calls `agy usage --json` once to save the new 7-day `end_time_utc`.
+4. **Daily cap & circuit breaker:** Enforces at most 1 usage fetch per 24h (`min_usage_fetch_interval_secs = 86400`), defers staggered multi-pool syncs cleanly, enforces a 6h per-pool ping cooldown, and stops retrying after 3 attempts (`[30s, 120s, 300s]` → `1h` cooldown).
+
+---
+
 ## Prerequisites
 
 - **Linux** (`x86_64`, `aarch64`) or **macOS** (Apple Silicon `aarch64` & Intel `x86_64`, macOS 11+; Windows Task Scheduler planned)
 - **Official Antigravity CLI (`agy`)** v1.5.22+ installed and on `PATH`
 - **Personal Google Account** (Free, Google AI Plus, Paid Google AI Pro, or Google AI Ultra; Workspace shared-quota tiers do not use consumer rolling clocks)
-- **Rust toolchain** (`cargo` / `rustc` 1.70+) if building from source
+- **Rust toolchain** (`cargo` / `rustc` 1.70+) only if building from source
 
 ---
 
