@@ -295,7 +295,7 @@ fn doctor_config_service_print_and_lock_contention_work() {
     assert!(cfg_out.status.success());
     assert!(new_cfg.exists());
 
-    // service print outputs systemd unit
+    // service print outputs systemd unit (Linux) or launchd plist (macOS)
     let svc_out = run_bin(
         &[
             "--config",
@@ -309,12 +309,26 @@ fn doctor_config_service_print_and_lock_contention_work() {
     );
     assert!(svc_out.status.success());
     let svc_text = String::from_utf8_lossy(&svc_out.stdout);
-    assert!(svc_text.contains("Restart=on-failure"));
-    assert!(svc_text.contains("WantedBy=default.target"));
-    assert!(!svc_text.contains("MemoryHigh=16M"));
-    assert!(!svc_text.contains("CPUQuota=5%"));
-    assert!(svc_text.contains("Environment=\"PATH="));
-    assert!(svc_text.contains(".local/bin"));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(svc_text.contains("Restart=on-failure"));
+        assert!(svc_text.contains("WantedBy=default.target"));
+        assert!(!svc_text.contains("MemoryHigh=16M"));
+        assert!(!svc_text.contains("CPUQuota=5%"));
+        assert!(svc_text.contains("Environment=\"PATH="));
+        assert!(svc_text.contains(".local/bin"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert!(svc_text.contains("io.github.raydenhui.antigravity-firstping"));
+        assert!(svc_text.contains("<key>ProgramArguments</key>"));
+        assert!(svc_text.contains("<key>RunAtLoad</key>"));
+        assert!(svc_text.contains("<key>KeepAlive</key>"));
+        assert!(svc_text.contains("<key>SuccessfulExit</key>"));
+        assert!(svc_text.contains("<false/>"));
+        assert!(svc_text.contains("/opt/homebrew/bin"));
+        assert!(svc_text.contains(".local/bin"));
+    }
 
     // Lock contention: hold run.lock and ensure `run` rejects second instance
     let lock_path = sb.state_dir.join("run.lock");
@@ -565,5 +579,24 @@ fn once_json_and_service_status_json_emit_valid_schemas() {
         j_svc.get("installed").and_then(JsonValue::as_bool),
         Some(false)
     );
-    assert!(j_svc.get("unit_path").and_then(JsonValue::as_str).is_some());
+    let unit_path = j_svc
+        .get("unit_path")
+        .and_then(JsonValue::as_str)
+        .expect("unit_path string");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            j_svc.get("manager").and_then(JsonValue::as_str),
+            Some("systemd")
+        );
+        assert!(unit_path.ends_with(".service"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(
+            j_svc.get("manager").and_then(JsonValue::as_str),
+            Some("launchd")
+        );
+        assert!(unit_path.ends_with(".plist"));
+    }
 }

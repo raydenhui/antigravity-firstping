@@ -27,10 +27,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 OS="$(uname -s)"
-if [[ "${OS}" != "Linux" ]]; then
-  echo "Unsupported OS '${OS}'. Linux is supported now; macOS and Windows are planned." >&2
-  exit 1
-fi
+case "${OS}" in
+  Linux) OS_LABEL="linux" ;;
+  Darwin) OS_LABEL="macos" ;;
+  *)
+    echo "Unsupported OS '${OS}'. Linux and macOS are supported now; Windows is planned." >&2
+    exit 1
+    ;;
+esac
 
 case "$(uname -m)" in
   x86_64|amd64) ARCH="x86_64" ;;
@@ -38,7 +42,7 @@ case "$(uname -m)" in
   *) echo "Unsupported CPU architecture '$(uname -m)'." >&2; exit 1 ;;
 esac
 
-echo "Target: ${INSTALL_DIR}/${BIN_NAME} (Linux/${ARCH}, version=${VERSION})"
+echo "Target: ${INSTALL_DIR}/${BIN_NAME} (${OS_LABEL}/${ARCH}, version=${VERSION})"
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "[dry-run] Would install ${BIN_NAME} without modifying disk."
   exit 0
@@ -68,29 +72,42 @@ install_from_source() {
   fi
 }
 
+verify_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c -
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -c -
+  else
+    echo "Error: sha256sum or shasum is required to verify checksums." >&2
+    return 1
+  fi
+}
+
 install_from_release() {
   command -v curl >/dev/null 2>&1 || return 1
   (
-    local tmp dl_base tag_url sum_url tarball
+    local tmp dl_base tag_url sum_url tarball sum_line
     tmp="$(mktemp -d)"
     trap 'rm -rf "${tmp}"' EXIT
     if [[ "${VERSION}" == "latest" ]]; then
       dl_base="https://github.com/${REPO}/releases/latest/download"
       sum_url="${dl_base}/SHA256SUMS.txt"
       curl -fsSL "${sum_url}" -o "${tmp}/SHA256SUMS.txt" || exit 1
-      tarball="$(awk "/linux-${ARCH}\\.tar\\.gz\$/ {print \$2; exit}" "${tmp}/SHA256SUMS.txt")"
+      tarball="$(awk -v suffix="-${OS_LABEL}-${ARCH}.tar.gz" 'length($2) >= length(suffix) && substr($2, length($2) - length(suffix) + 1) == suffix {print $2; exit}' "${tmp}/SHA256SUMS.txt")"
       [[ -n "${tarball}" ]] || exit 1
       tag_url="${dl_base}/${tarball}"
     else
       dl_base="https://github.com/${REPO}/releases/download/${VERSION}"
-      tarball="${BIN_NAME}-${VERSION}-linux-${ARCH}.tar.gz"
+      tarball="${BIN_NAME}-${VERSION}-${OS_LABEL}-${ARCH}.tar.gz"
       sum_url="${dl_base}/SHA256SUMS.txt"
       tag_url="${dl_base}/${tarball}"
       curl -fsSL "${sum_url}" -o "${tmp}/SHA256SUMS.txt" || exit 1
     fi
     echo "Downloading ${tarball}..."
     curl -fsSL "${tag_url}" -o "${tmp}/${tarball}" || exit 1
-    (cd "${tmp}" && grep " ${tarball}\$" SHA256SUMS.txt | sha256sum -c -)
+    sum_line="$(awk -v f="${tarball}" '$2 == f {print $0; exit}' "${tmp}/SHA256SUMS.txt")"
+    [[ -n "${sum_line}" ]] || { echo "Error: checksum entry for ${tarball} missing." >&2; exit 1; }
+    (cd "${tmp}" && printf '%s\n' "${sum_line}" | verify_sha256)
     tar -C "${tmp}" -xzf "${tmp}/${tarball}" "${BIN_NAME}"
     install -m 0755 "${tmp}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
   )
@@ -104,8 +121,13 @@ elif ! install_from_release; then
 fi
 
 echo "Installed: $("${INSTALL_DIR}/${BIN_NAME}" --version)"
+if [[ "${OS_LABEL}" == "macos" ]]; then
+  shell_rc="~/.zshrc"
+else
+  shell_rc="~/.bashrc"
+fi
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
-  *) echo "Note: add '${INSTALL_DIR}' to your PATH (e.g. export PATH=\"${INSTALL_DIR}:\$PATH\")." ;;
+  *) echo "Note: add '${INSTALL_DIR}' to your PATH in ${shell_rc} (e.g. export PATH=\"${INSTALL_DIR}:\$PATH\")." ;;
 esac
 echo "Next steps: ${BIN_NAME} doctor -> ${BIN_NAME} login -> ${BIN_NAME} service install"
