@@ -10,8 +10,12 @@ permissions:
 
 jobs:
   build-and-test:
-    name: Build, test, and verify
-    runs-on: ubuntu-latest
+    name: Build, test, and verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Check out
@@ -30,7 +34,7 @@ jobs:
         shell: bash
         # Ensures tests are never silently deleted or skipped. Raise MINIMUM_VALIDATION_TESTS when adding tests.
         env:
-          MINIMUM_VALIDATION_TESTS: "35"
+          MINIMUM_VALIDATION_TESTS: "38"
         run: |
           set -euo pipefail
           total_passed=$(awk '/^test result: ok\./ { sum += $4 } END { print sum + 0 }' test-output.txt)
@@ -57,13 +61,15 @@ jobs:
 
       - name: Lint install script
         shell: bash
-        run: bash -n install.sh
+        run: |
+          bash -n install.sh
+          ./install.sh --dry-run
 
       - name: Upload test output
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-output
+          name: test-output-${{ matrix.os }}
           path: test-output.txt
           if-no-files-found: ignore
           retention-days: 14
