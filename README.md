@@ -189,7 +189,7 @@ See [`config.example.json`](config.example.json):
 
 ## Roadmap
 
-- **v0.1 (Current):** Linux (`systemd --user`) and macOS (`launchd` LaunchAgent) user-space daemons
+- **v0.2 (Current):** Linux (`systemd --user`) and macOS (`launchd` LaunchAgent) user-space daemons
 - **Next:** Windows (Task Scheduler) and macOS `pmset` wake-from-sleep integration
 
 ## License
