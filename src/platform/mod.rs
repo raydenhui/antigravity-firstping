@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::json::JsonValue;
 
+pub mod cron;
 pub mod launchd_plist;
 pub mod systemd_unit;
 

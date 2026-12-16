@@ -1104,6 +1104,64 @@ fn cmd_config(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
     }
 }
 
+struct ServiceFlags {
+    cron: bool,
+    every_mins: u32,
+    as_json: bool,
+    help: bool,
+}
+
+fn parse_service_flags(sub: &str, args: &[String], allow_json: bool) -> Result<ServiceFlags, String> {
+    let mut cron = false;
+    let mut every_mins = platform::cron::DEFAULT_CRON_INTERVAL_MINS;
+    let mut every_set = false;
+    let mut as_json = false;
+    let mut help = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--cron" => cron = true,
+            "--every" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "--every requires an integer argument (1..=60)".to_string())?;
+                every_mins = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --every value '{}' (expected 1..=60)", val))?;
+                every_set = true;
+            }
+            _ if a.starts_with("--every=") => {
+                let val = &a["--every=".len()..];
+                every_mins = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --every value '{}' (expected 1..=60)", val))?;
+                every_set = true;
+            }
+            "--json" if allow_json => as_json = true,
+            "-h" | "--help" => help = true,
+            other => return Err(format!("unknown flag '{}' for `service {}`", other, sub)),
+        }
+        i += 1;
+    }
+
+    if every_set && !cron {
+        return Err("--every requires --cron".to_string());
+    }
+    if every_set && !matches!(sub, "print" | "install") {
+        return Err(format!("--every is only supported with `service print --cron` or `service install --cron`"));
+    }
+
+    Ok(ServiceFlags {
+        cron,
+        every_mins,
+        as_json,
+        help,
+    })
+}
+
 fn cmd_service(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
     let sub = args.first().map(String::as_str).unwrap_or("status");
     let rest = if args.len() > 1 { &args[1..] } else { &[] };
@@ -1111,61 +1169,109 @@ fn cmd_service(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
 
     match sub {
         "print" => {
+            let flags = parse_service_flags("print", rest, false)?;
+            if flags.help {
+                println!(
+                    "Usage: antigravity-firstping service print [--cron [--every <MIN>]]"
+                );
+                return Ok(0);
+            }
             let path_env = env::var("PATH").ok();
-            println!(
-                "{}",
-                platform::render_service_definition(
+            if flags.cron {
+                let entry = platform::cron::render_cron_entry(
                     &exe_path,
                     &opts.config_path,
                     &opts.state_dir,
-                    path_env.as_deref()
-                )
-            );
+                    path_env.as_deref(),
+                    flags.every_mins,
+                )?;
+                println!("{}", entry);
+            } else {
+                println!(
+                    "{}",
+                    platform::render_service_definition(
+                        &exe_path,
+                        &opts.config_path,
+                        &opts.state_dir,
+                        path_env.as_deref()
+                    )
+                );
+            }
             Ok(0)
         }
         "install" => {
+            let flags = parse_service_flags("install", rest, false)?;
+            if flags.help {
+                println!(
+                    "Usage: antigravity-firstping service install [--cron [--every <MIN>]]"
+                );
+                return Ok(0);
+            }
             if !opts.config_path.exists() {
                 Config::default().save_pretty(&opts.config_path)?;
                 println!("Created default config at {}", opts.config_path.display());
             }
             let (cfg, _) = Config::load_or_default(&opts.config_path)?;
-            let msg = platform::install_service(
-                &exe_path,
-                &opts.config_path,
-                &opts.state_dir,
-                &cfg.agy_bin,
-            )?;
+            let msg = if flags.cron {
+                platform::cron::install_cron_service(
+                    &exe_path,
+                    &opts.config_path,
+                    &opts.state_dir,
+                    &cfg.agy_bin,
+                    flags.every_mins,
+                )?
+            } else {
+                platform::install_service(
+                    &exe_path,
+                    &opts.config_path,
+                    &opts.state_dir,
+                    &cfg.agy_bin,
+                )?
+            };
             println!("{}", msg);
             Ok(0)
         }
         "uninstall" => {
-            let msg = platform::uninstall_service()?;
+            let flags = parse_service_flags("uninstall", rest, false)?;
+            if flags.help {
+                println!("Usage: antigravity-firstping service uninstall [--cron]");
+                return Ok(0);
+            }
+            let msg = if flags.cron {
+                platform::cron::uninstall_cron_service()?
+            } else {
+                platform::uninstall_service()?
+            };
             println!("{}", msg);
             Ok(0)
         }
         "status" => {
-            let mut as_json = false;
-            for a in rest {
-                match a.as_str() {
-                    "--json" => as_json = true,
-                    "-h" | "--help" => {
-                        println!("Usage: antigravity-firstping service status [--json]");
-                        return Ok(0);
-                    }
-                    other => return Err(format!("unknown flag '{}' for `service status`", other)),
-                }
+            let flags = parse_service_flags("status", rest, true)?;
+            if flags.help {
+                println!("Usage: antigravity-firstping service status [--cron] [--json]");
+                return Ok(0);
             }
-            if as_json {
-                let info = platform::query_service_info();
+            if flags.as_json {
+                let info = if flags.cron {
+                    platform::cron::query_cron_info()
+                } else {
+                    platform::query_service_info()
+                };
                 println!("{}", to_json_pretty(&info.to_json_value()).trim_end());
             } else {
-                let msg = platform::service_status()?;
+                let msg = if flags.cron {
+                    platform::cron::cron_service_status()?
+                } else {
+                    platform::service_status()?
+                };
                 println!("{}", msg);
             }
             Ok(0)
         }
         "-h" | "--help" => {
-            println!("Usage: antigravity-firstping service <install | uninstall | status [--json] | print>");
+            println!(
+                "Usage: antigravity-firstping service <install | uninstall | status [--json] | print> [--cron [--every <MIN>]]"
+            );
             Ok(0)
         }
         other => Err(format!("unknown `service` subcommand '{}'", other)),
@@ -1191,8 +1297,8 @@ COMMANDS:
     doctor [--dump-usage] [--json]          Check `agy`, auth, models, parser, and service status
                                             (exit: 0=ready, 2=login required, 3=agy missing, 4=BYOK)
     config <init [--force] | show>          Initialize or inspect config.json
-    service <install|uninstall|status [--json]|print>
-                                            Manage user-space auto-start (Linux systemd / macOS launchd)
+    service <install|uninstall|status [--json]|print> [--cron [--every <MIN>]]
+                                            Manage user-space auto-start (systemd, launchd, or cron)
 
 GLOBAL OPTIONS:
     --config <PATH>                         Override config file path

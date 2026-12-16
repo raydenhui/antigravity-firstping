@@ -330,6 +330,47 @@ fn doctor_config_service_print_and_lock_contention_work() {
         assert!(svc_text.contains(".local/bin"));
     }
 
+    // service print --cron outputs crontab line
+    let cron_out = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "service",
+            "print",
+            "--cron",
+        ],
+        Some(&sb.root),
+    );
+    assert!(cron_out.status.success());
+    let cron_text = String::from_utf8_lossy(&cron_out.stdout);
+    assert!(cron_text.starts_with("*/5 * * * * PATH="));
+    assert!(cron_text.contains("once >/dev/null 2>&1 # antigravity-firstping"));
+
+    let cron_15 = run_bin(
+        &[
+            "--config",
+            sb.config_path.to_str().unwrap(),
+            "--state-dir",
+            sb.state_dir.to_str().unwrap(),
+            "service",
+            "print",
+            "--cron",
+            "--every",
+            "15",
+        ],
+        Some(&sb.root),
+    );
+    assert!(cron_15.status.success());
+    assert!(String::from_utf8_lossy(&cron_15.stdout).starts_with("*/15 * * * * PATH="));
+
+    let bad_every = run_bin(
+        &["service", "print", "--every", "15"],
+        Some(&sb.root),
+    );
+    assert!(!bad_every.status.success());
+
     // Lock contention: hold run.lock and ensure `run` rejects second instance
     let lock_path = sb.state_dir.join("run.lock");
     let _held = ProcessLock::acquire(&lock_path).unwrap();
