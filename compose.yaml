@@ -1,0 +1,15 @@
+services:
+  firstping:
+    build: .
+    container_name: antigravity-firstping
+    init: true
+    restart: unless-stopped
+    volumes:
+      - firstping-auth:/home/firstping/.gemini
+      - firstping-config:/home/firstping/.config/antigravity-firstping
+      - firstping-state:/home/firstping/.local/state/antigravity-firstping
+
+volumes:
+  firstping-auth:
+  firstping-config:
+  firstping-state:
