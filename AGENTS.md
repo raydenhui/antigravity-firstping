@@ -31,7 +31,7 @@ When a user asks you to deploy `antigravity-firstping` on a Linux or macOS machi
      - If `true`: run `antigravity-firstping service install`.
        - On headless Linux where `checks.service.linger` is not `"yes"`, advise the user to run `loginctl enable-linger "$USER"` so the service runs across reboots without an active SSH login.
        - On Mac mini / headless macOS (`checks.service.manager == "launchd"`), advise enabling Automatic Login in System Settings → Users & Groups and running `sudo pmset -a sleep 0 autorestart 1` so the LaunchAgent starts on boot and stays awake.
-     - If `false` (container or non-systemd WSL): run `antigravity-firstping run` under the environment's process supervisor or `@reboot` cron entry.
+     - If `false` (container or non-systemd WSL): run `antigravity-firstping service install --cron` (if `crontab` is available), or run `antigravity-firstping run` under Docker Compose / the environment's process supervisor.
 
 4. **Verify live status and report back:**
    ```bash
@@ -54,7 +54,8 @@ Pure `std`-only Rust (`edition = "2021"`, **zero external crates** in `Cargo.tom
 - `src/parser.rs`: weekly quota bucket parser, model selector, and ping JSON envelope parser
 - `src/state.rs`: atomic `state.json` persistence (`tmp.<pid>` + `0600` + `fsync` + `rename`)
 - `src/config.rs`: XDG config loader and validator
-- `src/platform/{mod,unix,linux,macos,systemd_unit,launchd_plist,fallback}.rs`: `flock` lockfile, `pipe` + `poll(2)` sleeper, Linux `systemd --user` and macOS `launchd` helpers
+- `src/platform/{mod,unix,linux,macos,cron,systemd_unit,launchd_plist,fallback}.rs`: `flock` lockfile, `pipe` + `poll(2)` sleeper, Linux `systemd --user`, macOS `launchd`, and user `crontab` helpers
+- `Dockerfile`, `compose.yaml`, `docs/deployment.md`: optional Docker Compose build/setup and alternative deployment guides
 - `src/webhook.rs`: optional zero-idle-cost `curl -K -` JSON alert sender
 - `src/json.rs`, `src/time_util.rs`, `src/log.rs`: pure-`std` RFC 8259 JSON, UTC RFC 3339 math, 2 MiB rotating logger
 - `tests/integration_tests.rs`: end-to-end binary tests driven by mock `agy` scripts

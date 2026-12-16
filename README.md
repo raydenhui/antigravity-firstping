@@ -74,7 +74,7 @@ antigravity-firstping status
   ```bash
   loginctl enable-linger "$USER"
   ```
-- **Mac mini home servers (macOS):** `service install` creates `~/Library/LaunchAgents/io.github.raydenhui.antigravity-firstping.plist` and starts it immediately. See [Mac mini Home Server Setup](#mac-mini-home-server-setup) below to ensure it starts automatically on reboot and stays awake.
+- **Mac mini home servers (macOS):** `service install` creates `~/Library/LaunchAgents/io.github.raydenhui.antigravity-firstping.plist` and starts it immediately. See the [Mac mini guide](docs/deployment.md#mac-mini-home-server) to enable Automatic Login and keep-awake settings.
 
 ### Option B — One-Paste AI Agent Deploy
 
@@ -82,30 +82,14 @@ Paste this into your coding agent on the target Linux or macOS machine (only the
 
 > Deploy `https://github.com/raydenhui/antigravity-firstping` on this machine following `AGENTS.md`. Install the binary, run `doctor --json`, pause and give me the exact `login` command only if sign-in is required, then enable the user service and confirm `status --json`.
 
----
+<details>
+<summary>Alternative setups: Docker Compose · Cron (no daemon) · Mac mini home server</summary>
 
-## Mac mini Home Server Setup
+- **Docker Compose (NAS / Portainer / WSL):** Run in an isolated container via [`compose.yaml`](compose.yaml) — see [Docker Compose guide](docs/deployment.md#docker-compose).
+- **Cron (no daemon / no `systemd`):** Schedule `antigravity-firstping once` via `antigravity-firstping service install --cron` — see [Cron setup](docs/deployment.md#cron-no-daemon).
+- **Mac mini home server:** Enable Automatic Login and `pmset` wake settings so `launchd` starts after reboots — see [Mac mini guide](docs/deployment.md#mac-mini-home-server).
 
-If you run `antigravity-firstping` on an always-on Mac mini:
-
-1. **Install and sign in:**
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/raydenhui/antigravity-firstping/main/install.sh | bash
-   export PATH="$HOME/.local/bin:$PATH"
-   antigravity-firstping login   # or `login --no-browser` over SSH
-   antigravity-firstping doctor
-   antigravity-firstping service install
-   ```
-2. **Start automatically after reboot / power loss:**
-   - Enable **Automatic Login** for your user in **System Settings → Users & Groups** (LaunchAgents in `~/Library/LaunchAgents` load in your `gui/<uid>` session after login).
-   - Keep the Mac mini awake and enable auto-boot after power loss:
-     ```bash
-     sudo pmset -a sleep 0 autorestart 1
-     ```
-3. **Logs & Keychain:**
-   - Rotating daemon logs: `~/.local/state/antigravity-firstping/firstping.log`
-   - `launchd` stdout/stderr: `~/.local/state/antigravity-firstping/launchd.log`
-   - Running as a user LaunchAgent gives `agy` normal access to your login Keychain when signed in.
+</details>
 
 ---
 
@@ -139,7 +123,7 @@ If you run `antigravity-firstping` on an always-on Mac mini:
 | `antigravity-firstping status [--refresh] [--json]` | Show stored timers (**0** server calls unless `--refresh`) |
 | `antigravity-firstping doctor [--dump-usage] [--json]` | Check `agy`, auth, models, parser, and service manager |
 | `antigravity-firstping config init [--force] \| show` | Create or inspect `~/.config/antigravity-firstping/config.json` |
-| `antigravity-firstping service install \| uninstall \| status [--json] \| print` | Manage Linux `systemd --user` or macOS `launchd` auto-start |
+| `antigravity-firstping service install \| uninstall \| status [--json] \| print [--cron]` | Manage Linux `systemd --user`, macOS `launchd`, or user `crontab` auto-start |
 
 `doctor` exit codes: `0` = ready, `1` = unexpected error, `2` = human login required, `3` = `agy` missing, `4` = BYOK `modelProvider` conflict.
 
