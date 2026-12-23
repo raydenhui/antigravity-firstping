@@ -144,6 +144,7 @@ pub fn query_service_info() -> ServiceInfo {
         manager_available: systemd_available,
         systemd_available,
         launchd_available: false,
+        task_scheduler_available: false,
         unit_path: Some(unit_path.display().to_string()),
         installed,
         active,

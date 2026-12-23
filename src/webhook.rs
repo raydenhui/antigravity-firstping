@@ -102,23 +102,34 @@ fn escape_curl_config_value(s: &str) -> String {
 }
 
 fn post_json_via_curl(url: &str, json_payload: &str) -> Result<(), String> {
-    let mut child = Command::new("curl")
-        .args([
-            "-fsS",
-            "--max-time",
-            "15",
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "-K",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+    #[cfg(target_os = "windows")]
+    const CURL_BIN: &str = "curl.exe";
+    #[cfg(not(target_os = "windows"))]
+    const CURL_BIN: &str = "curl";
+
+    let mut cmd = Command::new(CURL_BIN);
+    cmd.args([
+        "-fsS",
+        "--max-time",
+        "15",
+        "-X",
+        "POST",
+        "-H",
+        "Content-Type: application/json",
+        "-K",
+        "-",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::platform::CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
         .spawn()
-        .map_err(|e| format!("failed to spawn curl: {}", e))?;
+        .map_err(|e| format!("failed to spawn {}: {}", CURL_BIN, e))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         // Pass both URL and payload via stdin config so secrets never appear in process argv.

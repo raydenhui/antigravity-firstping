@@ -293,6 +293,7 @@ mod imp {
             manager_available: available,
             systemd_available: false,
             launchd_available: false,
+            task_scheduler_available: false,
             unit_path: None,
             installed,
             active,
@@ -315,7 +316,7 @@ mod imp {
         _agy_bin: &str,
         _interval_mins: u32,
     ) -> Result<String, String> {
-        Err("user crontab management is only supported on Unix systems.".to_string())
+        Err("user crontab management is only supported on Unix systems (on Windows, use `antigravity-firstping service install` for Task Scheduler).".to_string())
     }
 
     pub fn uninstall_cron_service() -> Result<String, String> {
@@ -333,6 +334,7 @@ mod imp {
             manager_available: false,
             systemd_available: false,
             launchd_available: false,
+            task_scheduler_available: false,
             unit_path: None,
             installed: false,
             active: "unsupported".to_string(),

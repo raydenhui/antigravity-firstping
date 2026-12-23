@@ -87,7 +87,7 @@ pub fn render_service_definition(
     _state_dir: &Path,
     _path_env: Option<&str>,
 ) -> String {
-    "Background service auto-start is supported on Linux (systemd --user) and macOS (launchd). On this platform, run `antigravity-firstping run` under your task scheduler or process supervisor."
+    "Background service auto-start is supported on Linux (systemd --user), macOS (launchd), and Windows (Task Scheduler). On this platform, run `antigravity-firstping run` under your task scheduler or process supervisor."
         .to_string()
 }
 
@@ -97,15 +97,15 @@ pub fn install_service(
     _state_dir: &Path,
     _agy_bin: &str,
 ) -> Result<String, String> {
-    Err("service management is supported on Linux (systemd --user) and macOS (launchd) only (Windows Task Scheduler planned).".to_string())
+    Err("service management is supported on Linux (systemd --user), macOS (launchd), and Windows (Task Scheduler) only.".to_string())
 }
 
 pub fn uninstall_service() -> Result<String, String> {
-    Err("service management is supported on Linux (systemd --user) and macOS (launchd) only.".to_string())
+    Err("service management is supported on Linux (systemd --user), macOS (launchd), and Windows (Task Scheduler) only.".to_string())
 }
 
 pub fn service_status() -> Result<String, String> {
-    Err("service management is supported on Linux (systemd --user) and macOS (launchd) only.".to_string())
+    Err("service management is supported on Linux (systemd --user), macOS (launchd), and Windows (Task Scheduler) only.".to_string())
 }
 
 pub fn query_service_summary() -> Option<String> {
@@ -119,6 +119,7 @@ pub fn query_service_info() -> crate::platform::ServiceInfo {
         manager_available: false,
         systemd_available: false,
         launchd_available: false,
+        task_scheduler_available: false,
         unit_path: None,
         installed: false,
         active: "unsupported".to_string(),

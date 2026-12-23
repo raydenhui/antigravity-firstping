@@ -341,7 +341,7 @@ impl AppState {
             }
         }
 
-        if let Err(e) = fs::rename(&tmp_path, path) {
+        if let Err(e) = platform::replace_file_atomic(&tmp_path, path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
                 "failed to atomically replace state '{}': {}",

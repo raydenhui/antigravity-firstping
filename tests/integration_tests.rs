@@ -1,14 +1,19 @@
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use antigravity_firstping::json::{parse_json, JsonValue};
+use antigravity_firstping::json::{parse_json, to_json_compact, JsonValue};
 use antigravity_firstping::platform::ProcessLock;
 
 fn bin_path() -> &'static str {
     env!("CARGO_BIN_EXE_antigravity-firstping")
+}
+
+fn json_string_literal(s: &str) -> String {
+    to_json_compact(&JsonValue::String(s.to_string()))
 }
 
 struct TestSandbox {
@@ -27,7 +32,6 @@ impl TestSandbox {
         let root = std::env::temp_dir().join(format!("firstping_it_{}_{}", name, uniq));
         fs::create_dir_all(&root).unwrap();
 
-        let mock_agy = root.join("mock_agy.sh");
         let call_log = root.join("agy_calls.log");
         let ping_pwd = root.join("ping_pwd.txt");
         let usage_file = root.join("mock_usage.json");
@@ -36,8 +40,11 @@ impl TestSandbox {
 
         fs::write(&usage_file, usage_json).unwrap();
 
-        let script = format!(
-            r#"#!/bin/sh
+        #[cfg(unix)]
+        let mock_agy = {
+            let path = root.join("mock_agy.sh");
+            let script = format!(
+                r#"#!/bin/sh
 set -eu
 echo "$*" >> "{log}"
 case "${{1:-}}" in
@@ -86,16 +93,62 @@ MODELS
     ;;
 esac
 "#,
-            log = call_log.display(),
-            usage = usage_file.display(),
-            ping_pwd = ping_pwd.display(),
-        );
-        fs::write(&mock_agy, script).unwrap();
-        fs::set_permissions(&mock_agy, PermissionsExt::from_mode(0o755)).unwrap();
+                log = call_log.display(),
+                usage = usage_file.display(),
+                ping_pwd = ping_pwd.display(),
+            );
+            fs::write(&path, script).unwrap();
+            fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+            path
+        };
+
+        #[cfg(windows)]
+        let mock_agy = {
+            let path = root.join("mock_agy.cmd");
+            let script = format!(
+                "@echo off\r\n\
+>> \"{log}\" echo %*\r\n\
+if \"%~1\"==\"--version\" goto :do_version\r\n\
+if \"%~1\"==\"login\" goto :do_login\r\n\
+if \"%~1\"==\"models\" goto :do_models\r\n\
+if \"%~1\"==\"usage\" goto :do_usage\r\n\
+if \"%~1\"==\"-p\" goto :do_ping\r\n\
+echo unexpected args: %* 1>&2\r\n\
+exit /b 2\r\n\
+:do_version\r\n\
+echo agy 1.5.24\r\n\
+exit /b 0\r\n\
+:do_login\r\n\
+if \"%~2\"==\"--status\" (\r\n\
+  echo W1215 01:25:51.043173       1 composite_token_storage.go:699] Failed to load stored token from keyring, falling back to file: The name org.freedesktop.secrets was not provided by any .service files 1>&2\r\n\
+  echo Logged in as test@gmail.com ^(Google AI Pro^)\r\n\
+)\r\n\
+exit /b 0\r\n\
+:do_models\r\n\
+echo gemini-4-neon-xhigh       Gemini 4 Neon ^(XHigh^)\r\n\
+echo gemini-4-hydrogen-medium  Gemini 4 Hydrogen ^(Medium^)\r\n\
+echo gemini-4-hydrogen-low     Gemini 4 Hydrogen ^(Low^)\r\n\
+echo gemini-pro-orchestrator   Orchestrator ^(Carbon^)\r\n\
+echo claude-sonnet-5-5         Claude Sonnet 5.5\r\n\
+exit /b 0\r\n\
+:do_usage\r\n\
+type \"{usage}\"\r\n\
+exit /b 0\r\n\
+:do_ping\r\n\
+> \"{ping_pwd}\" cd\r\n\
+echo {{\"conversation_id\":\"conv-it-001\",\"status\":\"SUCCESS\",\"response\":\"ok\",\"usage\":{{\"total_tokens\":42}}}}\r\n\
+exit /b 0\r\n",
+                log = call_log.display(),
+                usage = usage_file.display(),
+                ping_pwd = ping_pwd.display(),
+            );
+            fs::write(&path, script).unwrap();
+            path
+        };
 
         let cfg = format!(
             r#"{{
-  "agy_bin": "{}",
+  "agy_bin": {},
   "pools": [],
   "prompt": "Reply with only: ok",
   "safety_buffer_secs": 15,
@@ -104,7 +157,7 @@ esac
   "min_ping_interval_secs": 21600,
   "command_timeout_secs": 30
 }}"#,
-            mock_agy.display()
+            json_string_literal(&mock_agy.display().to_string())
         );
         fs::write(&config_path, cfg).unwrap();
 
@@ -120,7 +173,7 @@ esac
         fs::read_to_string(&self.call_log)
             .unwrap_or_default()
             .lines()
-            .map(|s| s.to_string())
+            .map(|s| s.trim().to_string())
             .collect()
     }
 }
@@ -137,6 +190,12 @@ fn run_bin(args: &[&str], env_home: Option<&Path>) -> std::process::Output {
     cmd.env_remove("GEMINI_API_KEY");
     if let Some(h) = env_home {
         cmd.env("HOME", h);
+        #[cfg(windows)]
+        {
+            cmd.env("USERPROFILE", h);
+            cmd.env("APPDATA", h.join("AppData").join("Roaming"));
+            cmd.env("LOCALAPPDATA", h.join("AppData").join("Local"));
+        }
     }
     cmd.output().expect("execute binary")
 }
@@ -185,6 +244,7 @@ fn end_to_end_cold_start_no_timer_pings_and_subsequent_check_makes_zero_calls() 
     );
     let ping_line = calls1.iter().find(|l| l.starts_with("-p ")).unwrap();
     assert!(ping_line.contains("--model gemini-4-hydrogen-low"));
+    assert!(ping_line.contains("--disable-slash-commands"));
     assert!(ping_line.contains("useG1Credits"));
     let ping_cwd = fs::read_to_string(sb.root.join("ping_pwd.txt")).expect("ping_pwd recorded");
     assert!(
@@ -329,6 +389,13 @@ fn doctor_config_service_print_and_lock_contention_work() {
         assert!(svc_text.contains("/opt/homebrew/bin"));
         assert!(svc_text.contains(".local/bin"));
     }
+    #[cfg(target_os = "windows")]
+    {
+        assert!(svc_text.contains("<Task version=\"1.2\""));
+        assert!(svc_text.contains("<LogonTrigger>"));
+        assert!(svc_text.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(svc_text.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+    }
 
     // service print --cron outputs crontab line
     let cron_out = run_bin(
@@ -441,17 +508,34 @@ fn doctor_json_reports_ready_login_missing_agy_and_byok_exit_codes() {
     assert!(!auth_detail.contains("falling back to file"));
 
     // 2. Unauthenticated path (exit 2, next_action = human_login)
-    let mock_unauth = sb.root.join("mock_unauth.sh");
-    fs::write(
-        &mock_unauth,
-        "#!/bin/sh\ncase \"${1:-}\" in\n  --version) echo \"agy 1.5.24\"; exit 0 ;;\n  login) echo \"not logged in\"; exit 1 ;;\n  *) exit 1 ;;\nesac\n",
-    )
-    .unwrap();
-    fs::set_permissions(&mock_unauth, PermissionsExt::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    let mock_unauth = {
+        let p = sb.root.join("mock_unauth.sh");
+        fs::write(
+            &p,
+            "#!/bin/sh\ncase \"${1:-}\" in\n  --version) echo \"agy 1.5.24\"; exit 0 ;;\n  login) echo \"not logged in\"; exit 1 ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&p, PermissionsExt::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let mock_unauth = {
+        let p = sb.root.join("mock_unauth.cmd");
+        fs::write(
+            &p,
+            "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo agy 1.5.24\r\n  exit /b 0\r\n)\r\nif \"%~1\"==\"login\" (\r\n  echo not logged in\r\n  exit /b 1\r\n)\r\nexit /b 1\r\n",
+        )
+        .unwrap();
+        p
+    };
     let cfg_unauth = sb.root.join("cfg_unauth.json");
     fs::write(
         &cfg_unauth,
-        format!("{{\"agy_bin\":\"{}\"}}", mock_unauth.display()),
+        format!(
+            "{{\"agy_bin\":{}}}",
+            json_string_literal(&mock_unauth.display().to_string())
+        ),
     )
     .unwrap();
     let out_unauth = run_bin(
@@ -485,8 +569,8 @@ fn doctor_json_reports_ready_login_missing_agy_and_byok_exit_codes() {
     fs::write(
         &cfg_missing,
         format!(
-            "{{\"agy_bin\":\"{}\"}}",
-            sb.root.join("nonexistent-agy-bin").display()
+            "{{\"agy_bin\":{}}}",
+            json_string_literal(&sb.root.join("nonexistent-agy-bin").display().to_string())
         ),
     )
     .unwrap();
@@ -639,5 +723,13 @@ fn once_json_and_service_status_json_emit_valid_schemas() {
             Some("launchd")
         );
         assert!(unit_path.ends_with(".plist"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        assert_eq!(
+            j_svc.get("manager").and_then(JsonValue::as_str),
+            Some("task_scheduler")
+        );
+        assert!(unit_path.ends_with(".xml"));
     }
 }
