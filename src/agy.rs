@@ -93,6 +93,36 @@ impl RealAgyClient {
         self
     }
 
+    fn resolve_program(&self) -> PathBuf {
+        #[cfg(target_os = "windows")]
+        {
+            let bin = &self.agy_bin;
+            let has_sep = bin.contains('\\') || bin.contains('/');
+            let has_ext = bin
+                .rsplit(['\\', '/'])
+                .next()
+                .map(|n| n.contains('.'))
+                .unwrap_or(false);
+            if !has_sep && !has_ext {
+                if let Ok(path_env) = env::var("PATH") {
+                    for dir in path_env.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+                        for ext in [".exe", ".cmd", ".bat", ".com"] {
+                            let cand = Path::new(dir).join(format!("{}{}", bin, ext));
+                            if cand.is_file() {
+                                return cand;
+                            }
+                        }
+                    }
+                }
+            }
+            PathBuf::from(bin)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            PathBuf::from(&self.agy_bin)
+        }
+    }
+
     fn run_captured(&self, args: &[&str], strip_byok_env: bool) -> Result<(i32, String, String), AgyError> {
         self.run_captured_in(args, strip_byok_env, None)
     }
@@ -103,11 +133,17 @@ impl RealAgyClient {
         strip_byok_env: bool,
         cwd: Option<&Path>,
     ) -> Result<(i32, String, String), AgyError> {
-        let mut cmd = Command::new(&self.agy_bin);
+        let program = self.resolve_program();
+        let mut cmd = Command::new(&program);
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(crate::platform::CREATE_NO_WINDOW);
+        }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -228,7 +264,8 @@ impl AgyClient for RealAgyClient {
     }
 
     fn run_login(&self, no_browser: bool) -> Result<(), AgyError> {
-        let mut cmd = Command::new(&self.agy_bin);
+        let program = self.resolve_program();
+        let mut cmd = Command::new(&program);
         cmd.arg("login");
         if no_browser {
             cmd.arg("--no-browser");

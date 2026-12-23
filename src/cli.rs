@@ -604,7 +604,7 @@ fn cmd_doctor(opts: &GlobalOpts, args: &[String]) -> Result<i32, String> {
             "-h" | "--help" => {
                 println!(
                     "Usage: antigravity-firstping doctor [--dump-usage] [--json]\n\n\
-                     Verifies official `agy` CLI installation, auth, models, quota parsing, and systemd user status.\n\
+                     Verifies official `agy` CLI installation, auth, models, quota parsing, and background service status.\n\
                      Exit codes: 0=ready, 1=error, 2=human login required, 3=agy missing, 4=BYOK conflict."
                 );
                 return Ok(0);
@@ -1298,7 +1298,7 @@ COMMANDS:
                                             (exit: 0=ready, 2=login required, 3=agy missing, 4=BYOK)
     config <init [--force] | show>          Initialize or inspect config.json
     service <install|uninstall|status [--json]|print> [--cron [--every <MIN>]]
-                                            Manage user-space auto-start (systemd, launchd, or cron)
+                                            Manage user-space auto-start (systemd, launchd, Task Scheduler, or cron)
 
 GLOBAL OPTIONS:
     --config <PATH>                         Override config file path

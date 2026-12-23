@@ -1,7 +1,7 @@
 name: Release
 
-# Builds static Linux musl and macOS binaries on a version tag (or manual dispatch)
-# and attaches tarballs + SHA256SUMS.txt to a GitHub Release.
+# Builds static Linux musl, macOS, and Windows binaries on a version tag (or manual dispatch)
+# and attaches tarballs, zips, and SHA256SUMS.txt to a GitHub Release.
 on:
   push:
     tags:
@@ -143,9 +143,78 @@ jobs:
           path: dist/*.tar.gz
           retention-days: 1
 
+  build-windows:
+    name: Build Windows binaries
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Rust toolchain with Windows targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="dev-$(git rev-parse --short HEAD)"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run test suite
+        shell: bash
+        run: cargo test --all-targets --locked
+
+      - name: Build Windows x86_64 and aarch64 binaries
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.meta.outputs.tag }}"
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+
+          $targets = @(
+            @{ rust = "x86_64-pc-windows-msvc"; arch = "x86_64" },
+            @{ rust = "aarch64-pc-windows-msvc"; arch = "aarch64" }
+          )
+
+          foreach ($t in $targets) {
+            & cargo build --release --locked --target $t.rust
+            if ($LASTEXITCODE -ne 0) {
+              throw "cargo build failed for $($t.rust)"
+            }
+
+            $exePath = "target\$($t.rust)\release\antigravity-firstping.exe"
+            if ($t.arch -eq "x86_64") {
+              & $exePath --version
+              if ($LASTEXITCODE -ne 0) {
+                throw "binary --version check failed"
+              }
+            }
+
+            $zipPath = "dist\antigravity-firstping-$tag-windows-$($t.arch).zip"
+            Compress-Archive -Path $exePath -DestinationPath $zipPath -Force
+          }
+
+      - name: Upload Windows release zips
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*.zip
+          retention-days: 1
+
   publish:
     name: Generate checksums and publish release
-    needs: [build-linux, build-macos]
+    needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
 
     steps:
@@ -161,11 +230,17 @@ jobs:
           name: dist-macos
           path: dist
 
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-windows
+          path: dist
+
       - name: Generate SHA256SUMS.txt
         shell: bash
         run: |
           set -euo pipefail
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
           ls -lh dist/
 
@@ -178,6 +253,7 @@ jobs:
           gh release create "${TAG}" \
             --repo "${{ github.repository }}" \
             dist/*.tar.gz \
+            dist/*.zip \
             dist/SHA256SUMS.txt \
             --title "antigravity-firstping ${TAG}" \
             --generate-notes \

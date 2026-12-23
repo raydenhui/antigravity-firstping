@@ -373,30 +373,76 @@ impl Config {
 }
 
 pub fn default_config_path() -> PathBuf {
-    let base = env::var_os("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".config"));
-    base.join(APP_DIR_NAME).join("config.json")
+    #[cfg(target_os = "windows")]
+    {
+        let base = env::var_os("APPDATA")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
+        base.join(APP_DIR_NAME).join("config.json")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let base = env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".config"));
+        base.join(APP_DIR_NAME).join("config.json")
+    }
 }
 
 pub fn default_state_dir() -> PathBuf {
-    let base = env::var_os("XDG_STATE_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join(".local").join("state"));
-    base.join(APP_DIR_NAME)
+    #[cfg(target_os = "windows")]
+    {
+        let base = env::var_os("LOCALAPPDATA")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Local"));
+        base.join(APP_DIR_NAME)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let base = env::var_os("XDG_STATE_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".local").join("state"));
+        base.join(APP_DIR_NAME)
+    }
 }
 
 pub fn home_dir() -> PathBuf {
-    env::var_os("HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(p) = env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
+            return PathBuf::from(p);
+        }
+        if let Some(p) = env::var_os("HOME").filter(|s| !s.is_empty()) {
+            return PathBuf::from(p);
+        }
+        if let (Some(drive), Some(path)) = (
+            env::var_os("HOMEDRIVE").filter(|s| !s.is_empty()),
+            env::var_os("HOMEPATH").filter(|s| !s.is_empty()),
+        ) {
+            let mut full = drive;
+            full.push(path);
+            return PathBuf::from(full);
+        }
+        env::temp_dir()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+    }
 }
 
 pub fn expand_tilde(path_str: &str) -> PathBuf {
-    if let Some(rest) = path_str.strip_prefix("~/") {
+    if let Some(rest) = path_str
+        .strip_prefix("~/")
+        .or_else(|| path_str.strip_prefix("~\\"))
+    {
         home_dir().join(rest)
     } else if path_str == "~" {
         home_dir()

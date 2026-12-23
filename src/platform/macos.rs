@@ -204,6 +204,7 @@ pub fn query_service_info() -> ServiceInfo {
         manager_available: launchd_available,
         systemd_available: false,
         launchd_available,
+        task_scheduler_available: false,
         unit_path: Some(plist_path.display().to_string()),
         installed,
         active,

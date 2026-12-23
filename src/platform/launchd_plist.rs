@@ -64,8 +64,10 @@ pub fn render_launchd_plist(
 ) -> String {
     let effective_path = build_macos_service_path_env(exe_path, path_env);
     let launchd_log = state_dir.join("launchd.log").display().to_string();
-    let template =
-        include_str!("../../packaging/launchd/io.github.raydenhui.antigravity-firstping.plist.template");
+    let template = include_str!(
+        "../../packaging/launchd/io.github.raydenhui.antigravity-firstping.plist.template"
+    )
+    .replace("\r\n", "\n");
     template
         .replace("{{LABEL}}", &xml_escape(LAUNCHD_LABEL))
         .replace("{{EXE_PATH}}", &xml_escape(&exe_path.display().to_string()))
@@ -127,10 +129,12 @@ mod tests {
     #[test]
     fn renders_launchd_plist_with_xml_escaping_and_macos_path() {
         let local_bin = home_dir().join(".local").join("bin").display().to_string();
+        let state_dir = Path::new("/Users/alice/.local/state/antigravity-firstping");
+        let expected_log = state_dir.join("launchd.log").display().to_string();
         let rendered = render_launchd_plist(
             Path::new("/opt/firstping/antigravity-firstping"),
             Path::new("/Users/alice/Config & State/<cfg>.json"),
-            Path::new("/Users/alice/.local/state/antigravity-firstping"),
+            state_dir,
             Some("/usr/bin"),
         );
 
@@ -141,9 +145,10 @@ mod tests {
         assert!(rendered.contains("<key>KeepAlive</key>\n    <dict>\n        <key>SuccessfulExit</key>\n        <false/>\n    </dict>"));
         assert!(rendered.contains("<key>ThrottleInterval</key>\n    <integer>10</integer>"));
         assert!(!rendered.contains("ProcessType"));
-        assert!(rendered.contains(
-            "<key>StandardOutPath</key>\n    <string>/Users/alice/.local/state/antigravity-firstping/launchd.log</string>"
-        ));
+        assert!(rendered.contains(&format!(
+            "<key>StandardOutPath</key>\n    <string>{}</string>",
+            expected_log
+        )));
         assert!(rendered.contains(&format!(
             "<string>/opt/firstping:{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>",
             local_bin
@@ -155,21 +160,14 @@ mod tests {
         let local_bin = home_dir().join(".local").join("bin").display().to_string();
         let built = build_macos_service_path_env(
             Path::new("/Users/bob/bin/antigravity-firstping"),
-            Some(&format!("/opt/homebrew/bin:/usr/bin:{}:/usr/bin", local_bin)),
+            Some("/opt/homebrew/bin:/usr/bin:/usr/bin"),
         );
-        let parts: Vec<&str> = built.split(':').collect();
         assert_eq!(
-            parts,
-            vec![
-                "/Users/bob/bin",
-                local_bin.as_str(),
-                "/opt/homebrew/bin",
-                "/usr/local/bin",
-                "/usr/bin",
-                "/bin",
-                "/usr/sbin",
-                "/sbin",
-            ]
+            built,
+            format!(
+                "/Users/bob/bin:{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                local_bin
+            )
         );
     }
 

@@ -31,7 +31,7 @@ case "${OS}" in
   Linux) OS_LABEL="linux" ;;
   Darwin) OS_LABEL="macos" ;;
   *)
-    echo "Unsupported OS '${OS}'. Linux and macOS are supported now; Windows is planned." >&2
+    echo "Unsupported OS '${OS}'. Use install.sh on Linux/macOS, or install.ps1 on Windows." >&2
     exit 1
     ;;
 esac

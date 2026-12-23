@@ -1,6 +1,44 @@
-# Alternative Deployment Guides
+# Platform & Alternative Deployment Guides
 
-The [main README](../README.md#quick-start-linux--macos) covers the recommended native setup (`systemd --user` on Linux and `launchd` on macOS). Use one of the options below if you prefer containers, a daemonless `cron` job, or an always-on Mac mini configuration.
+The [main README](../README.md#quick-start-linux-macos--windows) covers quick setup for Linux (`systemd --user`), macOS (`launchd`), and Windows (`Task Scheduler`). Use the guides below for platform-specific always-on tuning, Docker Compose, or a daemonless `cron` setup.
+
+---
+
+## Windows Native (Task Scheduler)
+
+Recommended over WSL2 for Windows desktops, laptops, and mini-PCs:
+
+- **Zero VM overhead:** Runs as a tiny native Windows binary (~2 MB RSS, `0.0%` CPU in Win32 `WaitForSingleObject`) instead of keeping a WSL2 Hyper-V VM alive (~300–500 MB RAM).
+- **Reliable auto-start:** Starts automatically at user logon without needing to launch a WSL terminal or enable WSL systemd.
+- **Native Credential Manager:** Uses the exact same Windows user session and `agy` OAuth session you use interactively.
+
+1. **Install, sign in, and register the Scheduled Task (PowerShell, no Administrator required):**
+   ```powershell
+   irm https://raw.githubusercontent.com/raydenhui/antigravity-firstping/main/install.ps1 | iex
+   # Ensure the install directory is on PATH for this session (or open a new terminal after updating User PATH)
+   $env:PATH = "$env:LOCALAPPDATA\Programs\antigravity-firstping;$env:PATH"
+
+   antigravity-firstping login
+   antigravity-firstping doctor
+   antigravity-firstping service install
+   antigravity-firstping status
+   ```
+
+2. **What `service install` configures:**
+   - Registers a user-level task named `AntigravityFirstPing` in Windows Task Scheduler (`%LOCALAPPDATA%\antigravity-firstping\AntigravityFirstPing.task.xml`) and starts it immediately.
+   - Runs hidden (`<Hidden>true</Hidden>`) with `CREATE_NO_WINDOW` on child `agy` and `curl.exe` calls so no console window ever flashes.
+   - Uses `<LogonType>InteractiveToken</LogonType>` and `<RunLevel>LeastPrivilege</RunLevel>` (no UAC prompt or Admin rights needed).
+   - Sets `<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>` (overrides Task Scheduler's 72-hour default timeout), `<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>`, `<StartWhenAvailable>true</StartWhenAvailable>`, and automatic restart on failure (`PT1M` × 999).
+
+3. **Paths, logs, and management:**
+   - Config: `%APPDATA%\antigravity-firstping\config.json`
+   - State, lock & rotating logs: `%LOCALAPPDATA%\antigravity-firstping\` (`state.json`, `run.lock`, `firstping.log`)
+   - Inspect or remove:
+     ```powershell
+     antigravity-firstping service status
+     antigravity-firstping service uninstall
+     ```
+   - **Always-on PC / sleep tip:** If your Windows PC sleeps overnight, it will trigger the firstping as soon as it wakes up (or you can prevent sleep in Windows Power Settings / enable **Wake the computer to run this task** on `AntigravityFirstPing` in `taskschd.msc`).
 
 ---
 
