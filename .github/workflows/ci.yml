@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -34,7 +34,7 @@ jobs:
         shell: bash
         # Ensures tests are never silently deleted or skipped. Raise MINIMUM_VALIDATION_TESTS when adding tests.
         env:
-          MINIMUM_VALIDATION_TESTS: "40"
+          MINIMUM_VALIDATION_TESTS: "45"
         run: |
           set -euo pipefail
           total_passed=$(awk '/^test result: ok\./ { sum += $4 } END { print sum + 0 }' test-output.txt)
@@ -56,14 +56,42 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --release --locked
-          ./target/release/antigravity-firstping --version
-          ls -lh target/release/antigravity-firstping
+          bin="target/release/antigravity-firstping"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            bin="${bin}.exe"
+          fi
+          "./${bin}" --version
+          ls -lh "${bin}"
 
-      - name: Lint install script
+      - name: Verify Windows ARM64 cross-compile
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          rustup target add aarch64-pc-windows-msvc
+          cargo build --release --locked --target aarch64-pc-windows-msvc
+          ls -lh target/aarch64-pc-windows-msvc/release/antigravity-firstping.exe
+
+      - name: Lint Unix install script
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           bash -n install.sh
           ./install.sh --dry-run
+
+      - name: Lint Windows install script
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "install.ps1"), [ref]$null, [ref]$errors)
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          & .\install.ps1 -DryRun
 
       - name: Upload test output
         if: always()
