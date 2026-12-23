@@ -87,6 +87,7 @@ mod tests {
     #[test]
     fn renders_systemd_unit_with_paths_and_safe_defaults() {
         let local_bin = home_dir().join(".local").join("bin").display().to_string();
+        let escaped_local_bin = local_bin.replace('\\', "\\\\");
         let rendered = render_systemd_unit(
             Path::new("/opt/firstping/antigravity-firstping"),
             Path::new("/home/user/.config/antigravity-firstping/config.json"),
@@ -100,7 +101,7 @@ mod tests {
         assert!(!rendered.contains("CPUQuota=5%"));
         assert!(rendered.contains(&format!(
             "Environment=\"PATH=/opt/firstping:{}:/usr/bin\"",
-            local_bin
+            escaped_local_bin
         )));
     }
 
@@ -109,10 +110,9 @@ mod tests {
         let local_bin = home_dir().join(".local").join("bin").display().to_string();
         let built = build_service_path_env(
             Path::new("/custom/bin/antigravity-firstping"),
-            Some(&format!("/usr/bin:/custom/bin:{}:/usr/bin", local_bin)),
+            Some("/usr/bin:/custom/bin:/usr/bin"),
         );
-        let parts: Vec<&str> = built.split(':').collect();
-        assert_eq!(parts, vec!["/custom/bin", local_bin.as_str(), "/usr/bin"]);
+        assert_eq!(built, format!("/custom/bin:{}:/usr/bin", local_bin));
 
         let uniq = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -123,7 +123,11 @@ mod tests {
         let fake_agy = dir.join("agy");
         fs::write(&fake_agy, "#!/bin/sh\n").unwrap();
 
-        assert!(resolve_in_path("agy", &format!("/usr/bin:{}", dir.display())));
+        let path_sep = if cfg!(windows) { ';' } else { ':' };
+        assert!(resolve_in_path(
+            "agy",
+            &format!("/usr/bin{}{}", path_sep, dir.display())
+        ));
         assert!(resolve_in_path(fake_agy.to_str().unwrap(), "/usr/bin"));
         assert!(!resolve_in_path("definitely-missing-agy-bin", "/usr/bin"));
         let _ = fs::remove_dir_all(&dir);
