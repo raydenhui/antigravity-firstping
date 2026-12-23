@@ -36,7 +36,13 @@ With consumer Antigravity rolling windows, any idle gap $d$ after expiry stretch
 
 ## Quick Start (Linux, macOS & Windows)
 
-### Option A — Deploy Yourself
+### Option A — Deploy with AI Agent (One-Paste)
+
+Paste this into your coding agent on the target Linux, macOS, or Windows machine (only the Google sign-in step needs you):
+
+> Deploy `https://github.com/raydenhui/antigravity-firstping` on this machine following `AGENTS.md`. Install the binary, run `doctor --json`, pause and give me the exact `login` command only if sign-in is required, then enable the user service and confirm `status --json`.
+
+### Option B — Deploy Yourself
 
 **1. Install** (downloads a prebuilt release binary with SHA-256 verification or builds from source; no `sudo` or Administrator privileges required):
 
@@ -88,12 +94,6 @@ antigravity-firstping status
   ```
 - **Mac mini home servers (macOS):** `service install` creates `~/Library/LaunchAgents/io.github.raydenhui.antigravity-firstping.plist` and starts it immediately. See the [Mac mini guide](docs/deployment.md#mac-mini-home-server) to enable Automatic Login and keep-awake settings.
 - **Windows PC / mini-PC:** `service install` registers and immediately starts the silent `AntigravityFirstPing` Task Scheduler job (`LeastPrivilege`, no UAC prompt, no console window). See the [Windows guide](docs/deployment.md#windows-native-task-scheduler) for always-on power/logon tips.
-
-### Option B — One-Paste AI Agent Deploy
-
-Paste this into your coding agent on the target Linux, macOS, or Windows machine (only the Google sign-in step needs you):
-
-> Deploy `https://github.com/raydenhui/antigravity-firstping` on this machine following `AGENTS.md`. Install the binary, run `doctor --json`, pause and give me the exact `login` command only if sign-in is required, then enable the user service and confirm `status --json`.
 
 <details>
 <summary>Alternative & platform guides: Windows Task Scheduler · Docker Compose · Cron (no daemon) · Mac mini</summary>
